@@ -1,0 +1,584 @@
+import QtQuick
+import QtQuick.Window
+import QtQuick.Controls
+import QtWebSockets
+import "."
+
+// Native port of frontend/carousel.js. Same WebSocket protocol, same
+// gesture model, same layout — rendered by Qt Quick on the GPU instead of
+// Chromium. Sections below mirror the JS file so the two are easy to
+// diff when one of them changes.
+Window {
+    id: win
+    required property string backendUrl
+    required property int uiRotation
+    required property bool startFullscreen
+
+    // Windowed (desktop dev) size matches the rotated panel's logical size.
+    width: uiRotation === 90 || uiRotation === 270 ? 480 : 853
+    height: uiRotation === 90 || uiRotation === 270 ? 853 : 480
+    visible: true
+    visibility: startFullscreen ? Window.FullScreen : Window.Windowed
+    color: Theme.ink
+    title: "NTS"
+
+    // ── constants (carousel.js) ─────────────────────────────────
+    readonly property int pressHoldMs: 500
+    readonly property int pagePrefetchThreshold: 5
+    readonly property int volumeStep: 5
+    readonly property int volumePeekMs: 750
+    readonly property int pressHeldWatchdogMs: 30000
+
+    readonly property var topPages: [
+        { id: "now-playing", kind: "now-playing", label: "NOW PLAYING" },
+        { id: "channel-1",   kind: "channel",     label: "CHANNEL 1", deck: "live", channelId: "channel-1" },
+        { id: "channel-2",   kind: "channel",     label: "CHANNEL 2", deck: "live", channelId: "channel-2" },
+        { id: "explore-1",   kind: "explore",     label: "EXPLORE",   deck: "explore", slice: [0, 2] },
+        { id: "explore-2",   kind: "explore",     label: "EXPLORE",   deck: "explore", slice: [2, 4] },
+        { id: "genres",      kind: "list",        label: "GENRES",    deck: "genres" }
+    ]
+
+    // ── navigation state ────────────────────────────────────────
+    property int pageIndex: 0
+    property var itemCursors: ({})
+    property int cursorRev: 0
+    // Drilled-in decks: [{ deck, cursor, item }]. Empty = top level.
+    property var deckStack: []
+    readonly property bool atTop: deckStack.length === 0
+    // "passive" (fullscreen, rotate = volume) | "interactive"
+    property string npMode: "passive"
+    property bool pressHeld: false
+    property bool pressHeldTwisted: false
+
+    readonly property bool npPassive: atTop && topPages[pageIndex].kind === "now-playing" && npMode === "passive"
+
+    function cursorFor(pageId) { cursorRev; return itemCursors[pageId] || 0 }
+    function setCursor(pageId, v) { itemCursors[pageId] = v; cursorRev++ }
+
+    function pageVisibleCards(page) {
+        const cards = Store.cards(page.deck)
+        if (!cards) return null
+        return page.slice ? cards.slice(page.slice[0], page.slice[1]) : cards
+    }
+
+    // ── cursor / encoder ────────────────────────────────────────
+    function moveCursor(direction) {
+        if (atTop) moveTopCursor(direction)
+        else moveDeckCursor(direction)
+    }
+
+    function moveTopCursor(direction) {
+        const page = topPages[pageIndex]
+        const delta = direction === "next" ? 1 : -1
+
+        if (page.kind === "now-playing" && npMode === "passive") {
+            adjustVolume(delta * volumeStep)
+            return
+        }
+        if (page.kind === "list" || page.kind === "explore") {
+            const items = pageVisibleCards(page)
+            if (items && items.length) {
+                const next = cursorFor(page.id) + delta
+                if (next >= 0 && next < items.length) {
+                    setCursor(page.id, next)
+                    maybePrefetchTopPage(page)
+                    return
+                }
+            }
+        }
+        const newPage = pageIndex + delta
+        if (newPage >= 0 && newPage < topPages.length) pageIndex = newPage
+    }
+
+    function moveDeckCursor(direction) {
+        const entry = deckStack[deckStack.length - 1]
+        const cards = Store.cards(entry.deck)
+        if (!cards || !cards.length) return
+        const delta = direction === "next" ? 1 : -1
+        const next = Math.max(0, Math.min(cards.length - 1, entry.cursor + delta))
+        if (next === entry.cursor) return
+        entry.cursor = next
+        entry.item.focused = next
+        maybePrefetchDeck(entry)
+    }
+
+    // ── click / long-press ──────────────────────────────────────
+    function click() {
+        if (atTop) clickTop()
+        else {
+            const entry = deckStack[deckStack.length - 1]
+            const cards = Store.cards(entry.deck)
+            if (cards && cards.length) triggerCard(cards[entry.cursor])
+        }
+    }
+
+    function clickTop() {
+        const page = topPages[pageIndex]
+        if (page.kind === "now-playing") {
+            npMode = npMode === "interactive" ? "passive" : "interactive"
+            return
+        }
+        if (page.kind === "channel") {
+            const cards = Store.cards("live") || []
+            const target = cards.find(c => c.id === page.channelId)
+            if (target) triggerCard(target)
+            return
+        }
+        const items = pageVisibleCards(page)
+        if (!items || !items.length) return
+        triggerCard(items[cursorFor(page.id)])
+    }
+
+    function triggerCard(card) {
+        if (!card) return
+        if (card.kind === "enter-deck") {
+            enterDeck(card.deck, card.label)
+        } else if (card.kind === "play") {
+            const np = Store.np
+            const sameAsCurrent = card.id === np.card_id && (np.state === "playing" || np.state === "loading")
+            if (!sameAsCurrent) send({ type: "play", card_id: card.id, queue: queueForCurrentContext() })
+            goToTopLevel()
+        }
+    }
+
+    function queueForCurrentContext() {
+        let cards
+        if (atTop) {
+            const page = topPages[pageIndex]
+            if (!page.deck) return []
+            cards = Store.cards(page.deck)
+        } else {
+            cards = Store.cards(deckStack[deckStack.length - 1].deck)
+        }
+        if (!cards) return []
+        return cards.filter(c => c.kind === "play").map(c => c.id)
+    }
+
+    function backGesture() {
+        if (atTop) {
+            const page = topPages[pageIndex]
+            if (page.kind === "now-playing") {
+                const np = Store.np
+                if (np.state === "playing" || np.paused) send({ type: np.paused ? "resume" : "pause" })
+                return
+            }
+            goToTopLevel("interactive")
+            return
+        }
+        const s = deckStack.slice()
+        s.pop()
+        deckStack = s
+        stack.pop()
+    }
+
+    function enterDeck(deckId, label) {
+        if (label) Store.deckTitles[deckId] = label
+        if (!Store.cards(deckId)) send({ type: "request_deck", deck_id: deckId, offset: 0 })
+        const item = stack.push(listPageComponent, {
+            deckId: deckId,
+            title: Store.deckLabel(deckId),
+            focused: 0,
+            showLoadingMore: true
+        })
+        deckStack = deckStack.concat([{ deck: deckId, cursor: 0, item: item }])
+    }
+
+    function goToTopLevel(targetMode) {
+        const wasOnNp = atTop && pageIndex === 0
+        const wasDrilled = !atTop
+        npMode = targetMode || "passive"
+        resetTopCursors(0)
+        if (wasDrilled) {
+            deckStack = []
+            stack.pop(null)
+            carousel.snapTo(0, false)
+        } else if (!wasOnNp) {
+            carousel.snapTo(0, true)
+        }
+    }
+
+    function resetTopCursors(focusedPageIndex) {
+        for (let i = 0; i < topPages.length; i++) {
+            const page = topPages[i]
+            if (!page.deck) continue
+            const items = pageVisibleCards(page)
+            const lastIdx = items && items.length ? items.length - 1 : 0
+            itemCursors[page.id] = i < focusedPageIndex ? lastIdx : 0
+        }
+        cursorRev++
+    }
+
+    function adjustVolume(delta) {
+        const cur = Store.np.volume !== undefined && Store.np.volume !== null ? Store.np.volume : 60
+        const next = Math.max(0, Math.min(100, cur + delta))
+        if (next !== cur) {
+            Store.np = Object.assign({}, Store.np, { volume: next })
+            send({ type: "set_volume", value: next })
+        }
+        volumePeek.peek()
+    }
+
+    // ── prefetch ────────────────────────────────────────────────
+    function maybePrefetchTopPage(page) {
+        const meta = Store.deckMeta[page.deck]
+        if (!meta || !meta.hasMore || meta.pending) return
+        const cards = Store.cards(page.deck)
+        if (!cards) return
+        if (cursorFor(page.id) >= cards.length - pagePrefetchThreshold) {
+            meta.pending = true
+            send({ type: "request_deck", deck_id: page.deck, offset: meta.nextOffset })
+        }
+    }
+
+    function maybePrefetchDeck(entry) {
+        const meta = Store.deckMeta[entry.deck]
+        if (!meta || !meta.hasMore || meta.pending) return
+        const cards = Store.cards(entry.deck)
+        if (!cards) return
+        if (entry.cursor >= cards.length - pagePrefetchThreshold) {
+            meta.pending = true
+            send({ type: "request_deck", deck_id: entry.deck, offset: meta.nextOffset })
+        }
+    }
+
+    // ── encoder events (from backend) ───────────────────────────
+    function clearPressHeld() {
+        pressHeld = false
+        pressHeldTwisted = false
+        pressWatchdog.stop()
+    }
+
+    function handleEncoder(ev) {
+        if (ev.event === "rotate") {
+            const direction = ev.direction === "cw" ? "next" : "prev"
+            if (pressHeld) {
+                pressHeldTwisted = true
+                adjustVolume((direction === "next" ? 1 : -1) * volumeStep)
+            } else {
+                moveCursor(direction)
+            }
+        } else if (ev.event === "press_start") {
+            pressHeld = true
+            pressHeldTwisted = false
+            pressWatchdog.restart()
+        } else if (ev.event === "click") {
+            clearPressHeld()
+            click()
+        } else if (ev.event === "back") {
+            backGesture()
+        } else if (ev.event === "press_end") {
+            clearPressHeld()
+        }
+    }
+
+    Timer { id: pressWatchdog; interval: win.pressHeldWatchdogMs; onTriggered: win.clearPressHeld() }
+
+    // ── WebSocket ───────────────────────────────────────────────
+    function send(msg) {
+        if (socket.status === WebSocket.Open) socket.sendTextMessage(JSON.stringify(msg))
+    }
+
+    WebSocket {
+        id: socket
+        url: win.backendUrl
+        active: true
+        onStatusChanged: (status) => {
+            if (status === WebSocket.Open) {
+                win.send({ type: "ready" })
+                const seen = {}
+                for (const p of win.topPages) {
+                    if (p.deck && !seen[p.deck]) {
+                        seen[p.deck] = true
+                        win.send({ type: "request_deck", deck_id: p.deck, offset: 0 })
+                    }
+                }
+            } else if (status === WebSocket.Closed || status === WebSocket.Error) {
+                reconnect.restart()
+            }
+        }
+        onTextMessageReceived: (message) => {
+            let msg
+            try { msg = JSON.parse(message) } catch (e) { return }
+            if (msg.type === "encoder") win.handleEncoder(msg)
+            else if (msg.type === "deck_data") Store.ingestDeck(msg)
+            else if (msg.type === "now_playing") Store.np = msg
+            else if (msg.type === "screen_dimmed") {
+                const onNpTop = win.atTop && win.topPages[win.pageIndex].kind === "now-playing"
+                if (!onNpTop) win.goToTopLevel()
+            }
+        }
+    }
+    Timer {
+        id: reconnect
+        interval: 500
+        onTriggered: { socket.active = false; socket.active = true }
+    }
+
+    // ── layout ──────────────────────────────────────────────────
+    // Rotation is applied in the scene: eglfs' own rotation setting
+    // doesn't apply to Qt Quick windows.
+    Item {
+        id: stage
+        readonly property bool sideways: win.uiRotation === 90 || win.uiRotation === 270
+        width: sideways ? win.height : win.width
+        height: sideways ? win.width : win.height
+        anchors.centerIn: parent
+        rotation: win.uiRotation
+        focus: true
+
+        // #screen — inset under the chrome, full-bleed in NP-passive.
+        Item {
+            id: screenArea
+            property real insetTop: win.npPassive ? 0 : Theme.chromeH
+            property real insetSide: win.npPassive ? 0 : 12
+            Behavior on insetTop { NumberAnimation { duration: 480; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+            Behavior on insetSide { NumberAnimation { duration: 480; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+            x: insetSide
+            y: insetTop
+            width: stage.width - insetSide * 2
+            height: stage.height - insetTop - insetSide
+            clip: true
+
+            StackView {
+                id: stack
+                anchors.fill: parent
+                initialItem: carousel
+
+                pushEnter: Transition { PropertyAction { property: "z"; value: 0 } NumberAnimation { property: "opacity"; from: 1; to: 1; duration: 320 } }
+                pushExit: Transition { PropertyAction { property: "z"; value: 1 } NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+                popEnter: Transition { PropertyAction { property: "z"; value: 0 } NumberAnimation { property: "opacity"; from: 1; to: 1; duration: 320 } }
+                popExit: Transition { PropertyAction { property: "z"; value: 1 } NumberAnimation { property: "opacity"; from: 1; to: 0; duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+            }
+
+            // Rounded page corners without an offscreen mask: a thick
+            // ink-coloured border whose inner edge has the page radius.
+            Rectangle {
+                readonly property real band: 24
+                property real r: (win.npPassive || !win.atTop) ? 0 : 20
+                Behavior on r { NumberAnimation { duration: 480; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+                anchors.fill: parent
+                anchors.margins: -band
+                radius: r + band
+                color: "transparent"
+                border.width: band
+                border.color: Theme.ink
+                z: 5
+            }
+        }
+
+        // ── top-level carousel (vertical page slide) ────────────
+        Item {
+            id: carousel
+            property bool animateSlide: true
+
+            function snapTo(index, fade) {
+                if (!fade) {
+                    animateSlide = false
+                    win.pageIndex = index
+                    animateSlide = true
+                    return
+                }
+                snapAnim.target = index
+                snapAnim.restart()
+            }
+
+            SequentialAnimation {
+                id: snapAnim
+                property int target: 0
+                NumberAnimation { target: pages; property: "opacity"; to: 0; duration: 160; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut }
+                ScriptAction { script: { carousel.animateSlide = false; win.pageIndex = snapAnim.target; carousel.animateSlide = true } }
+                NumberAnimation { target: pages; property: "opacity"; to: 1; duration: 480; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut }
+            }
+
+            Item {
+                id: pages
+                width: carousel.width
+                height: carousel.height * win.topPages.length
+                y: -win.pageIndex * carousel.height
+                Behavior on y {
+                    enabled: carousel.animateSlide
+                    NumberAnimation { duration: 180; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeSlide }
+                }
+
+                // Only the active page and its sliding neighbour render.
+                component Slot: Item {
+                    required property int slot
+                    width: carousel.width
+                    height: carousel.height
+                    y: slot * carousel.height
+                    visible: Math.abs(slot * carousel.height + pages.y) < carousel.height
+                }
+
+                Slot { slot: 0; NowPlayingPage { anchors.fill: parent } }
+                Slot { slot: 1; ChannelPage { anchors.fill: parent; channelId: "channel-1" } }
+                Slot { slot: 2; ChannelPage { anchors.fill: parent; channelId: "channel-2" } }
+                Slot { slot: 3; ExplorePage { anchors.fill: parent; sliceStart: 0; sliceEnd: 2; focused: win.cursorFor("explore-1") } }
+                Slot { slot: 4; ExplorePage { anchors.fill: parent; sliceStart: 2; sliceEnd: 4; focused: win.cursorFor("explore-2") } }
+                Slot {
+                    slot: 5
+                    ListPage {
+                        anchors.fill: parent
+                        deckId: "genres"
+                        title: "GENRES"
+                        subtitle: "SELECT A GENRE"
+                        focused: win.cursorFor("genres")
+                    }
+                }
+            }
+        }
+
+        Component {
+            id: listPageComponent
+            ListPage {}
+        }
+
+        // ── chrome bar ──────────────────────────────────────────
+        Item {
+            id: chrome
+            width: stage.width
+            height: Theme.chromeH
+            z: 10
+            Row {
+                anchors.left: parent.left
+                anchors.leftMargin: 18
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
+                Image {
+                    anchors.verticalCenter: parent.verticalCenter
+                    source: "assets/nts-mark.png"
+                    sourceSize: Qt.size(24, 24)
+                    width: 24; height: 24
+                }
+                MetaLabel {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: win.atTop ? win.topPages[win.pageIndex].label
+                                    : Store.deckLabel(win.deckStack[win.deckStack.length - 1].deck)
+                }
+            }
+            Row {
+                anchors.right: parent.right
+                anchors.rightMargin: 18
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
+                Row {
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 8
+                    opacity: win.npPassive ? 0 : 1
+                    Behavior on opacity { NumberAnimation { duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+                    Repeater {
+                        model: win.topPages.length
+                        Rectangle {
+                            required property int index
+                            readonly property bool on: index === win.pageIndex
+                            width: 5; height: 5; radius: 2.5
+                            color: on ? Theme.accent : Theme.paperSoft
+                            scale: on ? 1.4 : 1
+                            Behavior on scale { NumberAnimation { duration: 220 } }
+                            Behavior on color { ColorAnimation { duration: 220 } }
+                        }
+                    }
+                }
+                MetaLabel {
+                    id: clock
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "--:--"
+                    Timer {
+                        interval: 1000; running: true; repeat: true; triggeredOnStart: true
+                        onTriggered: {
+                            const t = Qt.formatTime(new Date(), "HH:mm")
+                            if (clock.text !== t) clock.text = t
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── volume peek ─────────────────────────────────────────
+        Item {
+            id: volumePeek
+            z: 11
+            x: Theme.pagePadX
+            width: stage.width - Theme.pagePadX * 2
+            height: 20
+            property bool shown: false
+            y: stage.height - 14 - height + (shown ? 0 : 12)
+            opacity: shown ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+            Behavior on y { NumberAnimation { duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+            readonly property int vol: Store.np.volume !== undefined && Store.np.volume !== null ? Store.np.volume : 60
+
+            function peek() { shown = true; peekTimer.restart() }
+            Timer { id: peekTimer; interval: win.volumePeekMs; onTriggered: volumePeek.shown = false }
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: volLabel.left
+                anchors.rightMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                height: 2
+                color: Theme.paperFaint
+                Rectangle {
+                    height: parent.height
+                    width: parent.width * volumePeek.vol / 100
+                    color: Theme.paper
+                    Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+                }
+            }
+            MetaLabel {
+                id: volLabel
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(64, implicitWidth)
+                horizontalAlignment: Text.AlignRight
+                text: "VOL " + volumePeek.vol
+            }
+        }
+
+        // ── keyboard / wheel stand-in for the encoder (dev) ─────
+        // Same protocol as the browser stub: events go to the backend,
+        // which broadcasts them back to every client.
+        property bool keyDown: false
+        property bool keyTwisted: false
+        property bool keyBackFired: false
+        Timer {
+            id: holdTimer
+            interval: win.pressHoldMs
+            onTriggered: if (!stage.keyTwisted) { stage.keyBackFired = true; win.send({ type: "encoder", event: "back" }) }
+        }
+        function rotateKey(dir) {
+            if (keyDown) keyTwisted = true
+            win.send({ type: "encoder", event: "rotate", direction: dir, velocity: 1 })
+        }
+        Keys.onPressed: (e) => {
+            if (e.key === Qt.Key_Left || e.key === Qt.Key_Up) { rotateKey("ccw"); e.accepted = true }
+            else if (e.key === Qt.Key_Right || e.key === Qt.Key_Down) { rotateKey("cw"); e.accepted = true }
+            else if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && !e.isAutoRepeat && !keyDown) {
+                keyDown = true; keyBackFired = false; keyTwisted = false
+                win.send({ type: "encoder", event: "press_start" })
+                holdTimer.restart()
+                e.accepted = true
+            } else if (e.key === Qt.Key_Escape) {
+                win.send({ type: "encoder", event: "back" }); e.accepted = true
+            }
+        }
+        Keys.onReleased: (e) => {
+            if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && !e.isAutoRepeat) {
+                holdTimer.stop()
+                win.send({ type: "encoder", event: (keyTwisted || keyBackFired) ? "press_end" : "click" })
+                keyDown = false; keyBackFired = false; keyTwisted = false
+                e.accepted = true
+            }
+        }
+        WheelHandler {
+            property real accum: 0
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: (ev) => {
+                accum += -ev.angleDelta.y
+                while (Math.abs(accum) >= 120) {
+                    win.send({ type: "encoder", event: "rotate", direction: accum > 0 ? "cw" : "ccw", velocity: 1 })
+                    accum -= accum > 0 ? 120 : -120
+                }
+            }
+        }
+    }
+}

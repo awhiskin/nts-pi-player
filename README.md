@@ -213,6 +213,59 @@ Open <http://localhost:8000> in any browser. `--reload` watches the project tree
 
 ---
 
+## Native Qt UI (alternative to the Chromium kiosk)
+
+`qtui/` is a native Qt Quick front end that replaces Chromium on the Pi. It speaks the same WebSocket protocol, so the backend, the encoder handling and the browser UI (still handy from a laptop on the LAN) are all unchanged. It renders straight to the display through eglfs/KMS, so there's no X, openbox or browser running.
+
+What it changes compared to the kiosk:
+
+- **GPU-rendered scene graph.** Page slides, row focus and fades are animated on the render thread instead of through DOM layout and paint.
+- **Virtualised lists.** Only on-screen rows exist, so a 120-episode deck costs the same as a 10-item one.
+- **Artwork decoded at display size** (not full resolution), kept in an on-disk HTTP cache across restarts, with neighbouring rows' artwork prefetched. While the next image decodes, the previous one stays on screen, so the background never flashes to black.
+
+Layout, type scale, colours, gestures and timings are ported from `frontend/style.css` and `carousel.js`. Known differences:
+
+- The CSS `grayscale/contrast/saturate` filters on artwork are skipped, and `brightness(0.75)` on list backgrounds is folded into a darker scrim.
+- The chrome bar text uses plain paper colour instead of `mix-blend-mode: difference`.
+
+### Install on the Pi
+
+Requires a Trixie-based Raspberry Pi OS (Debian 13 or later), because Bookworm doesn't package PySide6. Run `setup.sh` first, then:
+
+```sh
+./scripts/setup-qt.sh
+```
+
+This installs PySide6 and the Qt 6 QML modules from apt, switches boot to console without autologin (so the `startx`/Chromium hook no longer fires) and installs `nts-pi-player-ui.service`. It then reboots.
+
+Useful commands:
+
+```sh
+sudo systemctl restart nts-pi-player-ui      # restart the UI
+journalctl -u nts-pi-player-ui -f            # logs
+```
+
+Rotation and scaling default to the kiosk's current values: `xrandr --rotate left` becomes `NTS_UI_ROTATION=270`, and `--force-device-scale-factor=1.50` becomes `QT_SCALE_FACTOR=1.5`. To change them, add `Environment=` lines to the unit. If the picture comes out upside down, use `NTS_UI_ROTATION=90`.
+
+To go back to Chromium:
+
+```sh
+sudo systemctl disable --now nts-pi-player-ui
+sudo raspi-config nonint do_boot_behaviour B2 && sudo reboot
+```
+
+### Run it on macOS or a desktop
+
+```sh
+.venv/bin/pip install PySide6
+.venv/bin/uvicorn backend.app:app --reload --host 127.0.0.1 --port 8000   # terminal 1
+.venv/bin/python -m qtui.main                                             # terminal 2
+```
+
+The window opens at 853×480 (the Pi's logical size). The arrow keys, Enter (tap or hold) and the scroll wheel drive it, just like the browser stub. Set `NTS_BACKEND_WS=ws://<pi-ip>:8000/ws` to point it at the Pi's backend instead.
+
+---
+
 ## Runtime state
 
 Saved volume and cached taxonomies (genres, moods) live in `~/.nts-pi-player/`. It's created on first run and safe to delete — anything missing is fetched again on next boot.
