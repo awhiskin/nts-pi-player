@@ -31,8 +31,16 @@ Item {
         shown = img
         img.z = 1
         if (previous) previous.z = 0
-        // Nothing underneath to fade from: appear at once.
-        if (!previous) { img.opacity = 1; return }
+        // Appear at once when there's nothing underneath to fade from, or
+        // when we're off screen (e.g. Now Playing while a channel page is
+        // up). A crossfade started off screen would still be running when
+        // the page fades in, flashing the previous artwork.
+        if (!previous || !root.visible) {
+            fade.stop()
+            img.opacity = 1
+            previous = null
+            return
+        }
         fade.stop()
         img.opacity = 0
         fade.target = img
