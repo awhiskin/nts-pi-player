@@ -136,9 +136,36 @@ Window {
         } else if (card.kind === "play") {
             const np = Store.np
             const sameAsCurrent = card.id === np.card_id && (np.state === "playing" || np.state === "loading")
-            if (!sameAsCurrent) send({ type: "play", card_id: card.id, queue: queueForCurrentContext() })
+            if (!sameAsCurrent) {
+                send({ type: "play", card_id: card.id, queue: queueForCurrentContext() })
+                optimisticNowPlaying(card)
+            }
             goToTopLevel()
         }
+    }
+
+    // Show the picked card on Now Playing immediately, mirroring what
+    // backend _handle_play will broadcast. Without this the fade to NP
+    // starts on the *previous* track's artwork and hard-swaps mid-fade
+    // when the backend's now_playing lands. The backend's message then
+    // overwrites this with the same values.
+    function optimisticNowPlaying(card) {
+        const id = card.id || ""
+        const live = id === "channel-1" || id === "channel-2"
+        const kind = live ? "live" : id.startsWith("mixtape:") ? "mixtape"
+                   : id.startsWith("episode:") ? "episode" : ""
+        Store.np = Object.assign({}, Store.np, {
+            state: "loading",
+            title: live ? (card.subtitle || card.label || "") : (card.label || ""),
+            subtitle: live ? "" : (card.subtitle || ""),
+            time_range: card.time_range || "",
+            location: card.location || "",
+            artwork: card.artwork || Store.np.artwork,
+            elapsed: null, duration: null, paused: false,
+            is_live: live || kind === "mixtape",
+            card_kind: kind,
+            card_id: id
+        })
     }
 
     function queueForCurrentContext() {
@@ -397,11 +424,16 @@ Window {
                 id: pages
                 width: carousel.width
                 height: carousel.height * win.topPages.length
-                y: -win.pageIndex * carousel.height
-                Behavior on y {
+                // Animate the page position, not y: y also depends on the
+                // carousel height, which animates during the NP mode
+                // change, and a Behavior on y would lag behind it and let
+                // the neighbouring page peek in.
+                property real pos: win.pageIndex
+                Behavior on pos {
                     enabled: carousel.animateSlide
                     NumberAnimation { duration: 180; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeSlide }
                 }
+                y: -pos * carousel.height
 
                 // Only the active page and its sliding neighbour render.
                 component Slot: Item {
