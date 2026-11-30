@@ -326,6 +326,9 @@ Window {
         rotation: win.uiRotation
         focus: true
 
+        // One fixed artwork decode size for the whole UI (see Theme).
+        Binding { target: Theme; property: "artDecodeWidth"; value: Math.max(stage.width, stage.height) }
+
         // #screen — inset under the chrome, full-bleed in NP-passive.
         Item {
             id: screenArea

@@ -22,7 +22,6 @@ Item {
     Rectangle { anchors.fill: parent; color: "black"; opacity: Theme.scrim }
     Prefetch {
         urls: root.card && root.card.next_artwork ? [root.card.next_artwork] : []
-        decodeWidth: Math.max(root.width, root.height)
     }
 
     Column {

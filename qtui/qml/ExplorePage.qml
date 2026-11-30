@@ -34,7 +34,6 @@ Item {
                 ArtImage {
                     anchors.fill: parent
                     source: banner.card.artwork || ""
-                    decodeWidth: Math.max(root.width, root.height)
                     scale: banner.on ? 1.03 : 1
                     Behavior on scale { NumberAnimation { duration: 800 } }
                 }

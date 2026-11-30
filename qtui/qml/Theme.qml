@@ -18,6 +18,12 @@ QtObject {
     readonly property string display: Qt.fontFamilies().indexOf("Inter") >= 0
                                       ? "Inter" : "Helvetica Neue"
 
+    // Width every piece of artwork is decoded at. Main.qml sets it once
+    // from the stage size. It must NOT follow an item's own size: the NP
+    // passive/interactive transition animates the page size, and a moving
+    // sourceSize makes Qt re-decode (and blank) every image on every frame.
+    property int artDecodeWidth: 853
+
     readonly property int pagePadX: 56
     readonly property int chromeH: 48
 

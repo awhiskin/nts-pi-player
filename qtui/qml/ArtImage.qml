@@ -1,14 +1,17 @@
 import QtQuick
+import "."
 
 // background-size: cover artwork that keeps showing the previous image
 // until the next one has decoded, so fast scrolling never flashes to
 // black. Two Image buffers, swapped on Ready. Decoded at roughly the
-// displayed size (sourceSize) — full-resolution NTS artwork decoding is
-// the main source of jank on a Pi.
+// screen size (sourceSize) — full-resolution NTS artwork decoding is
+// the main source of jank on a Pi. The decode size is fixed (see
+// Theme.artDecodeWidth) so resizing the item never triggers a re-decode,
+// and so every ArtImage/Prefetch shares the same pixmap-cache key.
 Item {
     id: root
     property string source: ""
-    property int decodeWidth: Math.max(width, height)
+    property int decodeWidth: Theme.artDecodeWidth
     readonly property bool hasImage: shown !== null
     property Image shown: null
 

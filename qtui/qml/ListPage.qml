@@ -23,11 +23,30 @@ Item {
     readonly property int count: _contentCount
     property int _contentCount: 0
 
-    readonly property var focusedCard: {
-        Store.rev
-        const cards = Store.cards(deckId)
-        return cards && focused >= 0 && focused < cards.length ? cards[focused] : null
+    // Bumped only when *this* deck changes. Store.rev would re-run these
+    // bindings whenever any deck got a page (every LATEST page refreshed
+    // GENRES and every other open list too).
+    property int _rev: 0
+
+    // Artwork follows the cursor only once it settles. A fast spin through
+    // LATEST would otherwise request and decode every row's artwork (and its
+    // prefetch neighbours) on the way past. Dropped requests are cancelled
+    // because nothing references them any more.
+    readonly property int artSettleMs: 220
+    property int settledFocus: 0
+    onFocusedChanged: settleTimer.restart()
+    Timer {
+        id: settleTimer
+        interval: root.artSettleMs
+        onTriggered: root.settledFocus = root.focused
     }
+
+    function _cardAt(i) {
+        const cards = Store.cards(deckId)
+        return cards && i >= 0 && i < cards.length ? cards[i] : null
+    }
+
+    readonly property var settledCard: { _rev; return _cardAt(settledFocus) }
 
     ListModel { id: rows }
 
@@ -54,8 +73,12 @@ Item {
         rows.clear()
         _contentCount = 0
         if (!cards) { _loaded = false; return }
-        for (let i = 0; i < cards.length; i++) rows.append(_row(cards[i]))
+        // One batched insert rather than one model signal per row.
+        rows.append(cards.map(_row))
         _contentCount = cards.length
+        // First paint: show artwork straight away, no settle delay.
+        settleTimer.stop()
+        settledFocus = focused
         _syncLoadingMore()
         _loaded = true
         _bindCurrent()
@@ -65,7 +88,7 @@ Item {
     function append(cards) {
         const last = rows.count ? rows.get(rows.count - 1) : null
         if (last && last.kind === "loading-more") rows.remove(rows.count - 1)
-        for (let i = 0; i < cards.length; i++) rows.append(_row(cards[i]))
+        if (cards.length) rows.append(cards.map(_row))
         _contentCount += cards.length
         _syncLoadingMore()
     }
@@ -81,6 +104,7 @@ Item {
         target: Store
         function onDeckUpdated(id, offset, cards) {
             if (id !== root.deckId) return
+            root._rev++
             if (offset === 0 || !root._loaded) root.rebuild()
             else root.append(cards)
         }
@@ -92,21 +116,21 @@ Item {
     ArtImage {
         id: bg
         anchors.fill: parent
-        source: root.focusedCard && root.focusedCard.artwork ? root.focusedCard.artwork : ""
+        source: root.settledCard && root.settledCard.artwork ? root.settledCard.artwork : ""
     }
     Rectangle {
         anchors.fill: parent; color: "black"
         opacity: bg.hasImage ? Theme.listScrim : Theme.scrim
     }
-    // Neighbouring artwork, so the background swap is a cache hit.
+    // Neighbouring artwork around where the cursor came to rest, so the
+    // next step or two is a cache hit.
     Prefetch {
-        decodeWidth: bg.decodeWidth
         urls: {
-            Store.rev
+            root._rev
             const cards = Store.cards(root.deckId) || []
             const out = []
             for (let d = -2; d <= 3; d++) {
-                const c = cards[root.focused + d]
+                const c = cards[root.settledFocus + d]
                 if (d !== 0 && c && c.artwork) out.push(c.artwork)
             }
             return out
