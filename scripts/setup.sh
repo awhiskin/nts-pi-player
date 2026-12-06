@@ -208,7 +208,44 @@ else
 fi
 rm -f "${TMP_SUDO}"
 
-# --- 9. smoke test: play Channel 1, prompt for confirmation ------------------
+# --- 9. DAC HAT maximum level ------------------------------------------------
+# The backend plays through an add-on DAC (HAT / USB) when one is present,
+# else the onboard jack (see backend/player.py). A DAC's hardware level is
+# the ceiling the app's volume works under: app 100% = this level. Many
+# DACs come up at full output (0 dB), which is very loud, so offer a lower
+# ceiling before the smoke test plays anything.
+
+step "Checking for a DAC HAT"
+DAC_CARD="$(sed -nE 's/^ *[0-9]+ \[([^ ]+) *\]:.*/\1/p' /proc/asound/cards 2>/dev/null \
+  | grep -viE '^(Headphones|vc4hdmi[0-9]*|HDMI[0-9]*|b1|b2)$' | head -n1 || true)"
+
+if [ -z "${DAC_CARD}" ]; then
+  ok "no add-on DAC found, audio will use the onboard 3.5mm jack"
+elif ! amixer -c "${DAC_CARD}" sget Digital >/dev/null 2>&1; then
+  ok "DAC '${DAC_CARD}' found, but it has no 'Digital' level control. Leaving its level alone."
+else
+  CUR_DB="$(amixer -c "${DAC_CARD}" sget Digital | grep -oE '\[-?[0-9.]+dB\]' | head -n1 | tr -d '[]')"
+  ok "DAC '${DAC_CARD}' found, maximum level currently ${CUR_DB:-unknown}"
+  echo "    The app's 100% volume plays at this level. 0 dB is the DAC's full output;"
+  echo "    lower it (e.g. -10) if that's too loud for your speaker or amp."
+  while true; do
+    read -r -p "    Maximum level in dB, or Enter to leave it at full output (0 dB): " DAC_DB
+    DAC_DB="${DAC_DB:-0}"
+    DAC_DB="${DAC_DB%[dD][bB]}"
+    DAC_DB="${DAC_DB// /}"
+    if [[ "${DAC_DB}" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] \
+       && awk -v v="${DAC_DB}" 'BEGIN { exit !(v <= 0 && v >= -100) }'; then
+      break
+    fi
+    c_red "    ! Enter a number from -100 to 0 (e.g. -10)."
+  done
+  amixer -c "${DAC_CARD}" -q sset Digital -- "${DAC_DB}dB"
+  # Persist across reboots (/var/lib/alsa/asound.state, restored at boot).
+  sudo alsactl store
+  ok "maximum level set to ${DAC_DB} dB and saved"
+fi
+
+# --- 10. smoke test: play Channel 1, prompt for confirmation -----------------
 
 step "Smoke test: playing NTS Channel 1 for ~6 seconds"
 
@@ -251,7 +288,7 @@ case "${ANSWER:-N}" in
     ;;
 esac
 
-# --- 10. final reboot --------------------------------------------------------
+# --- 11. final reboot --------------------------------------------------------
 
 step "All steps complete. Rebooting in 5 seconds (Ctrl-C to abort)"
 sleep 5

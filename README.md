@@ -173,14 +173,36 @@ After reboot the Pi autologins, starts X, openbox runs the autostart, and Chromi
 
 ## Audio output
 
-Default audio output is whatever the Pi is currently set to (typically the 3.5mm jack). To switch to HDMI or a USB DAC, run `sudo raspi-config` → System Options → Audio.
+The backend picks the output device itself when it starts (`backend/player.py`), by card *name*. ALSA's default can't be trusted here: it's often pinned by card *number* (e.g. in `~/.asoundrc`), and card numbers change between boots. The order of preference:
 
-mpv follows the system default. After changing the device, restart the service so the next playback picks up the new sink:
+1. `NTS_AUDIO_DEVICE`, if set: any mpv `--audio-device` string, e.g. `alsa/plughw:CARD=Headphones,DEV=0`. Set it to `auto` to let mpv choose.
+2. An add-on DAC (a HAT such as the Raspberry Pi DAC Pro, or a USB DAC), if one is present.
+3. The onboard 3.5mm jack.
+4. mpv's own default (anything that isn't a Pi, e.g. a dev laptop).
+
+The chosen device is logged at startup:
+
+```sh
+journalctl -u nts-pi-player | grep "audio device"
+```
+
+`mpv --audio-device=help` lists the device strings available on the Pi. To set an override, add `Environment=NTS_AUDIO_DEVICE=...` to the service (`sudo systemctl edit nts-pi-player`). The device is chosen once at startup, so restart the service after changing hardware or the override:
 
 ```sh
 sudo systemctl restart nts-pi-player
 ```
 
+### DAC maximum level
+
+The app's volume (0–100%) is mpv's software volume. 100% is the full signal, so the loudest the app can go is whatever the DAC's hardware level (its `Digital` control) is set to. Many DACs come up at 0 dB, their full output, which can be very loud. `scripts/setup.sh` asks what to set it to. To check or change it later:
+
+```sh
+amixer -c Pro sget Digital                 # current level ("Pro" = the DAC Pro's card name; see `aplay -l`)
+amixer -c Pro sset Digital -- -10dB        # set the ceiling to -10 dB (0dB = full output)
+sudo alsactl store                         # keep it across reboots
+```
+
+Before *raising* the level, turn the app volume down first (e.g. to 25%). Each +10 dB is roughly twice as loud at the same app setting.
 ---
 
 ## Without an encoder
