@@ -30,11 +30,7 @@ My encoder has a pin for 5V but seems to work fine using 3V3 pin instead; import
 
 ## Install on a Raspberry Pi
 
-Tested on Raspberry Pi OS Lite. Other Raspberry Pi OS variants likely work but are untested.
-
-Two paths: an automated setup script, or the same steps spelled out manually.
-
-### Path A — Automated install
+Tested on Raspberry Pi OS Lite (Trixie). Other Raspberry Pi OS variants likely work but are untested.
 
 From a fresh Pi (booted, on the network, accessible via SSH):
 
@@ -45,129 +41,27 @@ cd nts-pi-player
 ./scripts/setup.sh
 ```
 
-The script does everything in Path B end-to-end, then plays NTS Channel 1 for a few seconds and asks `Did you hear audio? [y/N]`. If you confirm, it reboots; the kiosk comes up automatically on the attached display.
+The script installs everything, then plays NTS Channel 1 for a few seconds and asks `Did you hear NTS Channel 1? [y/N]`. If you confirm, it reboots and the screen comes up on the attached display.
 
-If you didn't hear audio, it bails with a hint to check audio output (see [Audio output](#audio-output)) and the service status (`systemctl status nts-pi-player`).
+If you didn't hear audio, it stops with a hint to check audio output (see [Audio output](#audio-output)) and the service status (`systemctl status nts-pi-player`).
 
-### Path B — Manual install
+It needs a Trixie-based Raspberry Pi OS (Debian 13 or later), because Bookworm doesn't package PySide6.
 
-Same steps the script runs, in case you want to inspect or customise:
+### What the script does
 
-**1. Install system packages.**
+Each step is commented in [`scripts/setup.sh`](scripts/setup.sh), and re-running it is safe. In order:
 
-```sh
-sudo apt update
-sudo apt install -y \
-  mpv yt-dlp \
-  python3-venv python3-gpiozero python3-lgpio python3-websockets \
-  alsa-utils \
-  xserver-xorg xinit openbox chromium x11-xserver-utils \
-  git
-```
+1. Installs the apt packages: mpv and yt-dlp, the GPIO libraries, ALSA tools, and PySide6 with the Qt 6 QML modules.
+2. Creates the virtualenv with `--system-site-packages` (so it sees apt's `gpiozero`, `lgpio` and PySide6) and installs `requirements.txt`.
+3. Installs and starts `nts-pi-player.service`, the backend on port 8000.
+4. Sets boot to a console without autologin and installs `nts-pi-player-ui.service`, the screen (see [The screen](#the-screen)).
+5. Removes the hooks left by older versions that ran a Chromium kiosk (the `startx` hook, the openbox autostart, the `restart-kiosk` alias and its sudoers entry). It leaves the packages installed and prints how to remove them.
+6. Installs a udev rule that keeps the backlight dark at boot until the UI is up.
+7. Asks for the DAC's maximum level (see [DAC maximum level](#dac-maximum-level)).
+8. Installs the [AirPlay](#airplay) and [Spotify](#spotify) receivers.
+9. Runs the smoke test and reboots.
 
-**2. Clone the repo.**
-
-```sh
-git clone https://github.com/awhiskin/nts-pi-player.git
-cd nts-pi-player
-```
-
-**3. Create the virtualenv and install Python deps.**
-
-```sh
-python3 -m venv --system-site-packages .venv
-.venv/bin/pip install -r requirements.txt
-```
-
-`--system-site-packages` is required so the venv can see the apt-installed `gpiozero` and `lgpio` packages; the lgpio C extension is fragile to install via pip on a Pi, so we let apt own it.
-
-**4. Install and start the systemd unit.**
-
-```sh
-sudo tee /etc/systemd/system/nts-pi-player.service >/dev/null <<EOF
-[Unit]
-Description=NTS Pi Player backend
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=$USER
-WorkingDirectory=$PWD
-Environment=PATH=$PWD/.venv/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=$PWD/.venv/bin/uvicorn backend.app:app --host 0.0.0.0 --port 8000
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now nts-pi-player
-```
-
-At this point the app is running. Verify by browsing to `http://<pi-ip>:8000` from another device on the LAN — the keyboard fallback (see [Without an encoder](#without-an-encoder)) lets you play a stream and confirm audio is coming out of the Pi.
-
-**5. Configure boot to console with autologin.**
-
-```sh
-sudo raspi-config nonint do_boot_behaviour B2
-```
-
-This sets the system to boot to a CLI on tty1 and autologin the current user.
-
-**6. Add the startx hook to `~/.bash_profile`.**
-
-```sh
-cat >> ~/.bash_profile <<'EOF'
-
-# nts-pi-player: start X (no cursor) on physical-console login
-if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-  exec startx -- -nocursor
-fi
-EOF
-```
-
-When the autologin getty drops you onto tty1, this hook replaces the shell with `startx`, bringing up X with no mouse cursor. SSH sessions are unaffected.
-
-**7. Add the openbox autostart kiosk launcher.**
-
-```sh
-mkdir -p ~/.config/openbox
-cat > ~/.config/openbox/autostart <<'EOF'
-# Disable screen blanking and DPMS power-off
-xset s off
-xset -dpms
-xset s noblank
-
-# Wait for the backend to come up
-while ! curl -sf http://127.0.0.1:8000/ >/dev/null; do
-  sleep 0.5
-done
-
-# Launch Chromium kiosk pointed at the local backend
-chromium \
-  --kiosk \
-  --noerrdialogs \
-  --disable-infobars \
-  --no-first-run \
-  --disable-features=TranslateUI \
-  --check-for-update-interval=31536000 \
-  --disable-pinch \
-  --overscroll-history-navigation=0 \
-  --force-device-scale-factor=1.50 \
-  http://127.0.0.1:8000/
-EOF
-```
-
-**8. Reboot.**
-
-```sh
-sudo reboot
-```
-
-After reboot the Pi autologins, starts X, openbox runs the autostart, and Chromium opens fullscreen against the backend.
+Once the backend is running you can also browse to `http://<pi-ip>:8000` from another device on the LAN. The keyboard fallback (see [Without an encoder](#without-an-encoder)) lets you play a stream and check audio.
 
 ---
 
@@ -317,46 +211,24 @@ Open <http://localhost:8000> in any browser. `--reload` watches the project tree
 
 ---
 
-## Native Qt UI (alternative to the Chromium kiosk)
+## The screen
 
-`qtui/` is a native Qt Quick front end that replaces Chromium on the Pi. It speaks the same WebSocket protocol, so the backend, the encoder handling and the browser UI (still handy from a laptop on the LAN) are all unchanged. It renders straight to the display through eglfs/KMS, so there's no X, openbox or browser running.
+`qtui/` is the Pi's display: a native Qt Quick front end that renders straight to the panel through eglfs/KMS, so there's no X, window manager or browser running. It speaks the same WebSocket protocol as the browser UI (`frontend/`, still handy from a laptop on the LAN).
 
-What it changes compared to the kiosk:
-
-- **GPU-rendered scene graph.** Page slides, row focus and fades are animated on the render thread instead of through DOM layout and paint.
+- **GPU-rendered scene graph.** Page slides, row focus and fades are animated on the render thread.
 - **Virtualised lists.** Only on-screen rows exist, so a 120-episode deck costs the same as a 10-item one.
 - **Artwork decoded at display size** (not full resolution), kept in an on-disk HTTP cache across restarts, with neighbouring rows' artwork prefetched. While the next image decodes, the previous one stays on screen, so the background never flashes to black.
 
-Layout, type scale, colours, gestures and timings are ported from `frontend/style.css` and `carousel.js`. Known differences:
+Layout, type scale, colours, gestures and timings match `frontend/style.css` and `carousel.js`, except that the CSS filters on artwork are skipped (`brightness(0.75)` on list backgrounds is folded into a darker scrim) and the chrome bar text uses plain paper colour instead of `mix-blend-mode: difference`.
 
-- The CSS `grayscale/contrast/saturate` filters on artwork are skipped, and `brightness(0.75)` on list backgrounds is folded into a darker scrim.
-- The chrome bar text uses plain paper colour instead of `mix-blend-mode: difference`.
-
-### Install on the Pi
-
-Requires a Trixie-based Raspberry Pi OS (Debian 13 or later), because Bookworm doesn't package PySide6. Run `setup.sh` first, then:
-
-```sh
-./scripts/setup-qt.sh
-```
-
-This installs PySide6 and the Qt 6 QML modules from apt, switches boot to console without autologin (so the `startx`/Chromium hook no longer fires) and installs `nts-pi-player-ui.service`. It then reboots.
-
-Useful commands:
+`scripts/setup.sh` installs it as `nts-pi-player-ui.service`. Useful commands:
 
 ```sh
 sudo systemctl restart nts-pi-player-ui      # restart the UI
 journalctl -u nts-pi-player-ui -f            # logs
 ```
 
-Rotation and scaling default to the kiosk's current values: `xrandr --rotate left` becomes `NTS_UI_ROTATION=270`, and `--force-device-scale-factor=1.50` becomes `QT_SCALE_FACTOR=1.5`. To change them, add `Environment=` lines to the unit. If the picture comes out upside down, use `NTS_UI_ROTATION=90`.
-
-To go back to Chromium:
-
-```sh
-sudo systemctl disable --now nts-pi-player-ui
-sudo raspi-config nonint do_boot_behaviour B2 && sudo reboot
-```
+The panel is native portrait, so the UI rotates its scene by `NTS_UI_ROTATION=270` and scales by `QT_SCALE_FACTOR=1.5` (1280×720 → 853×480). To change them, add `Environment=` lines to the unit. If the picture comes out upside down, use `NTS_UI_ROTATION=90`.
 
 ### Run it on macOS or a desktop
 

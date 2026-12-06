@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Bootstrap the NTS Pi Player on a fresh Raspberry Pi.
+# Bootstrap the NTS Pi Player on a fresh Raspberry Pi: the backend, the
+# native Qt Quick screen (qtui/), the DAC level, and the AirPlay and
+# Spotify receivers.
 # Run from the repo root or from anywhere — the script locates itself.
 # Idempotent: safe to re-run after fixing a problem.
 
@@ -31,6 +33,14 @@ fi
 
 [ -f "${REPO_DIR}/backend/app.py" ] || die "Can't find backend/app.py. Run from a clone of nts-pi-player."
 
+# The screen is PySide6 (Qt 6), packaged from Debian 13 (Trixie) on.
+. /etc/os-release
+case "${VERSION_CODENAME:-}" in
+  bookworm|bullseye|buster)
+    die "Raspberry Pi OS ${VERSION_CODENAME} has no PySide6 packages. Use a Trixie-based image (Raspberry Pi OS released Oct 2025 or later)."
+    ;;
+esac
+
 # Receiver settings, checked before anything is installed. Both receivers
 # use the name; the backend's unit (step 3) carries the Spotify volume.
 SPEAKER_NAME="${NTS_SPEAKER_NAME:-Pi Speakers}"
@@ -43,7 +53,9 @@ if ! [[ "${SPOTIFY_VOLUME}" =~ ^[0-9]+$ ]] || [ "${SPOTIFY_VOLUME}" -gt 100 ]; t
 fi
 SPOTIFY_VOLUME="$((10#${SPOTIFY_VOLUME}))"
 
-step "Caching sudo credentials (you may be prompted once)"
+step "Checking sudo (you may be prompted once)"
+# `sudo -v` asks for a password unless every sudoers rule for this user is
+# NOPASSWD, so try a passwordless command first.
 sudo -n true 2>/dev/null || sudo -v
 
 # --- 1. apt packages ---------------------------------------------------------
@@ -53,10 +65,25 @@ sudo apt update
 sudo apt install -y \
   mpv yt-dlp \
   python3-venv python3-gpiozero python3-lgpio python3-websockets \
-  alsa-utils \
-  xserver-xorg xinit openbox chromium x11-xserver-utils \
+  alsa-utils curl \
+  python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtnetwork \
+  python3-pyside6.qtqml python3-pyside6.qtquick \
+  qml6-module-qtqml qml6-module-qtqml-models qml6-module-qtqml-workerscript \
+  qml6-module-qtquick qml6-module-qtquick-window \
+  qml6-module-qtquick-controls qml6-module-qtquick-templates \
+  qml6-module-qtwebsockets \
+  qt6-qpa-plugins \
+  fonts-inter \
   git
 ok "apt packages installed"
+
+python3 -c "import PySide6.QtQuick, PySide6.QtNetwork" || die "PySide6 import failed"
+if ! find /usr/lib -name 'libqeglfs-kms-integration.so' 2>/dev/null | grep -q .; then
+  c_red "    ! eglfs KMS integration plugin not found. The screen may not start under eglfs;"
+  c_red "      check 'apt-file search libqeglfs-kms-integration.so' for the package name."
+else
+  ok "Qt (PySide6) and the eglfs KMS plugin present"
+fi
 
 # --- 2. python venv + pip ----------------------------------------------------
 
@@ -103,93 +130,84 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now nts-pi-player
 ok "service installed, enabled, and started"
 
-# --- 4. boot-to-console autologin -------------------------------------------
+# --- 4. the screen: Qt UI service --------------------------------------------
+# qtui/ renders straight to the display through eglfs/KMS: no X, no window
+# manager, no browser. Boot goes to a console without autologin; the UI is
+# its own service.
 
-step "Configuring boot to console with autologin"
-sudo raspi-config nonint do_boot_behaviour B2
-ok "boot behaviour set (takes effect on next reboot)"
+step "Installing nts-pi-player-ui.service (the screen)"
+sudo raspi-config nonint do_boot_behaviour B1
+ok "boot to console without autologin"
 
-# --- 5. ~/.bash_profile startx hook -----------------------------------------
+sudo tee /etc/systemd/system/nts-pi-player-ui.service >/dev/null <<EOF
+[Unit]
+Description=NTS Pi Player UI (Qt Quick on eglfs)
+After=nts-pi-player.service systemd-user-sessions.service
+Wants=nts-pi-player.service
 
-step "Adding startx hook to ~/.bash_profile"
+[Service]
+Type=simple
+User=${USER_NAME}
+SupplementaryGroups=video render input
+WorkingDirectory=${REPO_DIR}
+RuntimeDirectory=nts-pi-player-ui
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/nts-pi-player-ui
+# Overrides — see qtui/run.sh for defaults:
+# Environment=NTS_UI_ROTATION=270
+# Environment=QT_SCALE_FACTOR=1.5
+# Keep the panel dark until the UI connects; the backend fades it up.
+ExecStartPre=-/bin/sh -c 'echo 0 > /sys/class/backlight/10-0045/brightness'
+ExecStart=${REPO_DIR}/qtui/run.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable nts-pi-player-ui
+ok "service installed and enabled (starts on the reboot at the end)"
+
+# --- 5. remove the old Chromium kiosk hooks ----------------------------------
+# Earlier versions of this script drove the screen with X + openbox +
+# Chromium. Take out the hooks they left behind; leave the packages (a hint
+# says how to remove them).
+
+step "Removing the old Chromium kiosk hooks, if present"
 PROFILE="${HOME}/.bash_profile"
-MARKER="# nts-pi-player startx hook"
-
-if grep -qF "${MARKER}" "${PROFILE}" 2>/dev/null; then
-  ok "startx hook already present, skipping"
-else
-  cat >> "${PROFILE}" <<'EOF'
-
-# nts-pi-player startx hook
-if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-  exec startx -- -nocursor -br
+if grep -qF "# nts-pi-player startx hook" "${PROFILE}" 2>/dev/null; then
+  # The block is the marker line plus the 3-line if/fi after it.
+  sed -i '/^# nts-pi-player startx hook$/,/^fi$/d' "${PROFILE}"
+  ok "startx hook removed from ~/.bash_profile"
 fi
-EOF
-  ok "startx hook appended"
-fi
-
-# --- 6. openbox autostart (kiosk launcher) -----------------------------------
-
-step "Installing openbox kiosk autostart"
 AUTOSTART="${HOME}/.config/openbox/autostart"
-mkdir -p "$(dirname "${AUTOSTART}")"
-
-if [ -f "${AUTOSTART}" ] && ! grep -qF "nts-pi-player kiosk" "${AUTOSTART}"; then
-  c_red "    ! ${AUTOSTART} already exists and isn't ours. Leaving it alone."
-  c_red "      Inspect it manually and either remove or merge before re-running."
-else
-  cat > "${AUTOSTART}" <<'EOF'
-# nts-pi-player kiosk autostart
-
-# Blank the backlight before Chromium starts — the dimmer fades it back
-# up once the frontend signals ready, hiding the Chromium white flash
-# that's visible at full brightness on a kiosk restart.
-echo 0 > /sys/class/backlight/10-0045/brightness
-
-# Rotate DSI panel to landscape (KMS reports panel as native portrait)
-xrandr --output DSI-1 --rotate left
-
-# Paint the X root window black so the pre-Chromium flash is not white
-xsetroot -solid black
-
-# Disable screen blanking and DPMS power-off
-xset s off
-xset -dpms
-xset s noblank
-
-# Wait for the backend to come up
-while ! curl -sf http://127.0.0.1:8000/ >/dev/null; do
-  sleep 0.5
-done
-
-# Launch Chromium kiosk pointed at the local backend
-chromium \
-  --kiosk \
-  --noerrdialogs \
-  --disable-infobars \
-  --no-first-run \
-  --disable-features=TranslateUI \
-  --check-for-update-interval=31536000 \
-  --disable-pinch \
-  --overscroll-history-navigation=0 \
-  --force-device-scale-factor=1.50 \
-  --default-background-color=FF000000 \
-  --ignore-gpu-blocklist \
-  --enable-gpu-rasterization \
-  --enable-zero-copy \
-  http://127.0.0.1:8000/
-EOF
-  ok "openbox autostart written"
+if grep -qF "nts-pi-player kiosk" "${AUTOSTART}" 2>/dev/null; then
+  rm -f "${AUTOSTART}"
+  ok "openbox kiosk autostart removed"
 fi
+if grep -qF "alias restart-kiosk=" ~/.bashrc 2>/dev/null; then
+  sed -i -e '/^# Restart the kiosk session (bounces getty/d' -e '/^alias restart-kiosk=/d' ~/.bashrc
+  ok "restart-kiosk alias removed from ~/.bashrc"
+fi
+if sudo test -f /etc/sudoers.d/restart-kiosk; then
+  sudo rm -f /etc/sudoers.d/restart-kiosk
+  ok "/etc/sudoers.d/restart-kiosk removed"
+fi
+if dpkg -s chromium >/dev/null 2>&1; then
+  c_red "    ! Chromium and X are still installed but no longer used. To free the space:"
+  c_red "      sudo apt purge chromium chromium-common chromium-l10n chromium-sandbox rpi-chromium-mods \\"
+  c_red "        xserver-xorg xinit openbox x11-xserver-utils && sudo apt autoremove"
+fi
+ok "done"
 
-# --- 7. udev rule to blank the backlight at boot -----------------------------
+# --- 6. udev rule to blank the backlight at boot -----------------------------
 
 step "Installing udev rule to blank backlight on device-add"
 sudo tee /etc/udev/rules.d/99-nts-pi-player-backlight.rules >/dev/null <<'EOF'
 # nts-pi-player: blank the Touch Display 2 backlight the moment the panel
-# driver registers. Hides the white Chromium-loading flash visible at full
-# brightness during boot. The backend fades the screen back up once the
-# kiosk renders.
+# driver registers, so the boot console doesn't show at full brightness.
+# The backend fades the screen up once the UI has connected.
 #
 # ACTION=="add" is REQUIRED — without it, every brightness write would
 # trigger a "change" event that re-applies this rule and instantly snaps
@@ -199,32 +217,7 @@ EOF
 sudo udevadm control --reload
 ok "udev rule installed"
 
-# --- 8. restart-kiosk alias + passwordless sudoers --------------------------
-
-step "Installing restart-kiosk alias and passwordless sudo entry"
-if grep -qF "alias restart-kiosk=" ~/.bashrc 2>/dev/null; then
-  ok "alias already present in ~/.bashrc"
-else
-  cat >> ~/.bashrc <<'EOF'
-
-# Restart the kiosk session (bounces getty -> X -> openbox -> chromium)
-alias restart-kiosk="sudo systemctl restart getty@tty1"
-EOF
-  ok "alias appended to ~/.bashrc"
-fi
-
-# Validate before installing — a malformed sudoers file locks you out.
-TMP_SUDO=$(mktemp)
-echo "${USER_NAME} ALL=(ALL) NOPASSWD: /bin/systemctl restart getty@tty1" > "${TMP_SUDO}"
-if sudo visudo -cf "${TMP_SUDO}" >/dev/null; then
-  sudo install -m 440 -o root -g root "${TMP_SUDO}" /etc/sudoers.d/restart-kiosk
-  ok "sudoers drop-in installed at /etc/sudoers.d/restart-kiosk"
-else
-  c_red "    ! sudoers file failed validation, NOT installing"
-fi
-rm -f "${TMP_SUDO}"
-
-# --- 9. DAC HAT maximum level ------------------------------------------------
+# --- 7. DAC HAT maximum level ------------------------------------------------
 # The backend plays through an add-on DAC (HAT / USB) when one is present,
 # else the onboard jack (see backend/player.py). A DAC's hardware level is
 # the ceiling the app's volume works under: app 100% = this level. Many
@@ -265,7 +258,7 @@ else
 fi
 
 # --- audio output for the receivers (AirPlay, Spotify) -----------------------
-# Same card rule as backend/player.py: the add-on DAC (found in step 9),
+# Same card rule as backend/player.py: the add-on DAC (found in step 7),
 # else the onboard jack, else ALSA's default.
 
 if [ -n "${DAC_CARD:-}" ]; then
@@ -281,7 +274,7 @@ else
   OUTPUT_DEVICE="default"
 fi
 
-# --- 10. AirPlay receiver (shairport-sync) -----------------------------------
+# --- 8. AirPlay receiver (shairport-sync) -----------------------------------
 # The Pi doubles as an AirPlay 2 speaker. shairport-sync plays straight to
 # the same DAC; its session hooks tell the backend to stop NTS first and
 # when AirPlay is over. Trixie's shairport-sync package is built without
@@ -428,7 +421,7 @@ EOF
   fi
 fi
 
-# --- 11. Spotify Connect receiver (Spotify Soloist) --------------------------
+# --- 9. Spotify Connect receiver (Spotify Soloist) ---------------------------
 # The Pi also shows up in Spotify's device list, for Free and Premium
 # accounts. Soloist is Spotify's official receiver; it only plays through
 # PipeWire, so a private PipeWire + WirePlumber pair (system services, not
@@ -472,8 +465,8 @@ else
   sudo apt install -y --no-install-recommends pipewire pipewire-bin wireplumber curl
   ok "dependencies installed"
 
-  # The packages enable per-user PipeWire for every login, including the
-  # kiosk's autologin. Nothing here uses it, and its WirePlumber would
+  # The packages enable per-user PipeWire for every login (a console or
+  # ssh login starts it). Nothing here uses it, and its WirePlumber would
   # manage the sound cards, so keep it off.
   sudo systemctl --global mask pipewire.socket pipewire.service wireplumber.service >/dev/null
   ok "per-user PipeWire masked"
@@ -639,7 +632,7 @@ EOF
   ok "Spotify receiver running as \"${SPOTIFY_NAME}\" (starting volume ${SPOTIFY_VOLUME}%, updates weekly)"
 fi
 
-# --- 12. smoke test: play Channel 1, prompt for confirmation -----------------
+# --- 10. smoke test: play Channel 1, prompt for confirmation -----------------
 
 step "Smoke test: playing NTS Channel 1 for ~6 seconds"
 
@@ -682,8 +675,8 @@ case "${ANSWER:-N}" in
     ;;
 esac
 
-# --- 13. final reboot --------------------------------------------------------
+# --- 11. final reboot --------------------------------------------------------
 
-step "All steps complete. Rebooting in 5 seconds (Ctrl-C to abort)"
+step "All steps complete. Rebooting in 5 seconds to start the screen (Ctrl-C to abort)"
 sleep 5
 sudo reboot
