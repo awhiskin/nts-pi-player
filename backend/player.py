@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import os
+import re
 import subprocess
 from typing import Any, Awaitable, Callable, Optional
 
@@ -14,6 +16,48 @@ PROP_IDS = {
 }
 
 EventCallback = Callable[[dict], Awaitable[None]]
+
+log = logging.getLogger(__name__)
+
+ASOUND_CARDS = "/proc/asound/cards"
+# The Pi's built-in outputs. Any other card (a DAC HAT such as the
+# Raspberry Pi DAC Pro, or a USB DAC) is assumed to be the one you want.
+ONBOARD_CARD = "Headphones"
+_BUILTIN_CARD = re.compile(r"^(Headphones|vc4hdmi\d*|HDMI\d*|b1|b2)$", re.IGNORECASE)
+
+
+def _alsa_card_ids() -> list[str]:
+    """Card ids in /proc/asound/cards order, e.g. ["Headphones", "vc4hdmi0", "Pro"]."""
+    try:
+        with open(ASOUND_CARDS) as f:
+            text = f.read()
+    except OSError:
+        return []
+    return re.findall(r"^\s*\d+\s+\[(\S+)\s*\]", text, re.MULTILINE)
+
+
+def pick_audio_device() -> Optional[str]:
+    """mpv --audio-device to use.
+
+    Names the card rather than relying on ALSA's default, which on the Pi
+    is pinned by card *number* (~/.asoundrc) and the numbering isn't
+    stable across boots. Order of preference:
+      1. NTS_AUDIO_DEVICE, if set (any mpv device string; "auto" = mpv's own choice)
+      2. an add-on DAC (HAT / USB), if one is present
+      3. the onboard 3.5mm jack
+      4. mpv's default (not a Pi, e.g. a dev laptop)
+    Chosen once when mpv starts; a HAT can't be hot-plugged anyway.
+    """
+    override = os.getenv("NTS_AUDIO_DEVICE", "").strip()
+    if override:
+        return None if override == "auto" else override
+    cards = _alsa_card_ids()
+    for card in cards:
+        if not _BUILTIN_CARD.match(card):
+            return f"alsa/plughw:CARD={card},DEV=0"
+    if ONBOARD_CARD in cards:
+        return f"alsa/plughw:CARD={ONBOARD_CARD},DEV=0"
+    return None
 
 
 class Player:
@@ -32,14 +76,19 @@ class Player:
             os.unlink(SOCKET_PATH)
         except FileNotFoundError:
             pass
+        args = [
+            "mpv",
+            "--idle",
+            "--no-video",
+            "--really-quiet",
+            f"--input-ipc-server={SOCKET_PATH}",
+        ]
+        device = pick_audio_device()
+        if device:
+            args.append(f"--audio-device={device}")
+        log.warning("mpv audio device: %s", device or "mpv default")
         self._proc = subprocess.Popen(
-            [
-                "mpv",
-                "--idle",
-                "--no-video",
-                "--really-quiet",
-                f"--input-ipc-server={SOCKET_PATH}",
-            ],
+            args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
