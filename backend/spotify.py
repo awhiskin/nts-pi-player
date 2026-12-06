@@ -62,6 +62,10 @@ class SpotifyClient:
                 await task
             except asyncio.CancelledError:
                 pass
+        # The cancel may land after a connection ended (while its last
+        # events are delivered), past _run's own cleanup.
+        self._fail_commands()
+        self._clear_state()
 
     async def _run(self) -> None:
         while True:

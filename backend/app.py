@@ -77,9 +77,14 @@ def _spotify_start_volume(value: Optional[str]) -> int:
 
 
 # Spotify (Soloist) — see docs/superpowers/specs/2026-12-06-spotify-soloist-design.md.
-# The phone sets its own remembered volume when a session starts; the
-# first `playing` of each session sets this instead.
+# The phone sets its own remembered volume when a session starts, just
+# before or just after playback begins. Each session starts muted; any
+# volume the phone sends until SPOTIFY_SETTLE_SECONDS after the first
+# `playing` is set back to this, then the output is unmuted.
 SPOTIFY_START_VOLUME = _spotify_start_volume(os.getenv("NTS_SPOTIFY_VOLUME"))
+SPOTIFY_SETTLE_SECONDS = 1.0
+# Soloist's private PipeWire (see scripts/setup.sh): where wpctl finds it.
+SOLOIST_RUNTIME_DIR = os.getenv("NTS_SOLOIST_RUNTIME_DIR", "/run/nts-soloist")
 
 # RECENT LISTENS layout: "none" (one newest-first list, default) or
 # "genre" (genre → subgenre → episodes). Read once at startup.
@@ -350,11 +355,61 @@ async def on_metadata_item(type_: str, code: str, data: bytes) -> None:
 # client. Kept here rather than read from spotify.active, which the client
 # updates before handing us the event, so we can tell a session starting.
 _spotify_was_active: Optional[bool] = None
-# A session started and its first `playing` hasn't come yet: that one
-# sets the starting volume.
+# A session started and its volume hasn't settled yet: the output is muted
+# and any volume the phone sends is set back to SPOTIFY_START_VOLUME.
 _spotify_volume_reset_pending = False
+# Ends the settling SPOTIFY_SETTLE_SECONDS after the first `playing`.
+_spotify_settle_task: Optional[asyncio.Task] = None
 # Cover-art downloads in flight (held so they aren't garbage-collected).
 _spotify_art_tasks: set[asyncio.Task] = set()
+
+
+async def _set_spotify_muted(muted: bool) -> None:
+    """Mute or unmute Soloist's output (its PipeWire sink). Best-effort:
+    without PipeWire it only logs."""
+    env = {**os.environ, "XDG_RUNTIME_DIR": SOLOIST_RUNTIME_DIR}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0",
+            env=env,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        if await asyncio.wait_for(proc.wait(), 2.0) != 0:
+            log.warning("wpctl set-mute %s failed", muted)
+    except (OSError, asyncio.TimeoutError) as exc:
+        log.warning("Couldn't %s Spotify output: %s", "mute" if muted else "unmute", exc)
+
+
+def _cancel_spotify_settle() -> None:
+    global _spotify_settle_task
+    if _spotify_settle_task is not None and not _spotify_settle_task.done():
+        _spotify_settle_task.cancel()
+    _spotify_settle_task = None
+
+
+async def _start_spotify_settling() -> None:
+    """A session started: mute until its volume settles."""
+    global _spotify_volume_reset_pending
+    _cancel_spotify_settle()
+    _spotify_volume_reset_pending = True
+    await _set_spotify_muted(True)
+
+
+async def _stop_spotify_settling() -> None:
+    """Settled, or the session ended or was lost: unmute."""
+    global _spotify_volume_reset_pending
+    _cancel_spotify_settle()
+    if _spotify_volume_reset_pending:
+        _spotify_volume_reset_pending = False
+        await _set_spotify_muted(False)
+
+
+async def _settle_after_playing() -> None:
+    global _spotify_volume_reset_pending
+    await asyncio.sleep(SPOTIFY_SETTLE_SECONDS)
+    _spotify_volume_reset_pending = False
+    await _set_spotify_muted(False)
 
 
 async def _end_spotify_session() -> None:
@@ -364,7 +419,7 @@ async def _end_spotify_session() -> None:
 
 
 async def on_spotify_event(type_: str, msg: dict) -> None:
-    global _spotify_was_active, _spotify_volume_reset_pending
+    global _spotify_was_active, _spotify_settle_task
     if "is_active" in msg and type_ in ("auth_state", "device_changed", "playback_state"):
         was, active = _spotify_was_active, bool(msg["is_active"])
         _spotify_was_active = active
@@ -373,27 +428,37 @@ async def on_spotify_event(type_: str, msg: dict) -> None:
             # opens it. Nothing may follow (nothing queued, or it fails):
             # hand back to NTS unless buffering/playing (via begin)
             # cancels this.
-            _spotify_volume_reset_pending = True
+            await _start_spotify_settling()
             await receiver_begin("spotify")
             _arm_receiver_pause_end("spotify")
         elif not active and type_ == "auth_state" and was is not None:
             # Accounts switching (logged out, then the new one logs in and
             # goes active): not an end by itself, but if nothing follows,
             # hand back to NTS.
-            _spotify_volume_reset_pending = False
+            await _stop_spotify_settling()
             if receiver_state.source == "spotify":
                 _arm_receiver_pause_end("spotify")
             return
         elif not active:
-            _spotify_volume_reset_pending = False
+            await _stop_spotify_settling()
             await receiver_end("spotify")
             receiver_state.clear("spotify")
             return
+    if (
+        type_ == "volume_changed"
+        and _spotify_volume_reset_pending
+        and msg.get("volume") != SPOTIFY_START_VOLUME
+    ):
+        await spotify.set_volume(SPOTIFY_START_VOLUME)
     status = msg.get("status") if type_ in ("playback_state", "playback_changed") else None
     if status in ("playing", "buffering"):
         await receiver_begin("spotify")
-        if status == "playing" and _spotify_volume_reset_pending:
-            _spotify_volume_reset_pending = False
+        if (
+            status == "playing"
+            and _spotify_volume_reset_pending
+            and _spotify_settle_task is None
+        ):
+            _spotify_settle_task = asyncio.create_task(_settle_after_playing())
             await spotify.set_volume(SPOTIFY_START_VOLUME)
     elif status in ("paused", "idle") and receiver_state.source == "spotify":
         _arm_receiver_pause_end("spotify")
@@ -444,7 +509,10 @@ async def on_spotify_connect() -> None:
     reset the volume (the backend may have restarted mid-session)."""
     global _spotify_was_active, _spotify_volume_reset_pending
     _spotify_was_active = None
+    # Unmute whatever a lost connection (or a backend restart) left muted.
+    _cancel_spotify_settle()
     _spotify_volume_reset_pending = False
+    await _set_spotify_muted(False)
 
 
 async def on_spotify_disconnect() -> None:

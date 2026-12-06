@@ -26,6 +26,8 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         self.spotify.active = False
         self.spotify.status = ""
         self.fetch = mock.AsyncMock(return_value=None)
+        self.mute = mock.AsyncMock()
+        self.real_set_muted = app._set_spotify_muted
         patches = [
             mock.patch.object(app, "player", self.player),
             mock.patch.object(app, "broadcast", self.broadcast),
@@ -39,6 +41,9 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
             # Connected to an idle Soloist (snapshot already seen).
             mock.patch.object(app, "_spotify_was_active", False),
             mock.patch.object(app, "_spotify_volume_reset_pending", False),
+            mock.patch.object(app, "_spotify_settle_task", None),
+            mock.patch.object(app, "SPOTIFY_SETTLE_SECONDS", 0.02),
+            mock.patch.object(app, "_set_spotify_muted", self.mute),
             mock.patch.object(app, "_spotify_art_tasks", set()),
             mock.patch.object(app, "SPOTIFY_START_VOLUME", 25),
             mock.patch.object(app, "resolve_play_url", return_value="http://stream"),
@@ -54,6 +59,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
     async def _cancel_backstop(self):
         # Inside the loop: going active leaves a backstop armed.
         app._cancel_receiver_pause_end()
+        app._cancel_spotify_settle()
 
     async def _drain_art(self):
         while app._spotify_art_tasks:
@@ -231,7 +237,9 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         self.player.stop.assert_not_awaited()  # no second hand-over
         self.assertEqual(app.receiver_state.message()["title"], "New")
         # A new session: the new phone's remembered volume is reset.
-        self.spotify.set_volume.assert_awaited_once_with(25)
+        self.assertTrue(self.spotify.set_volume.await_args_list)
+        self.assertTrue(all(c.args == (25,) for c in self.spotify.set_volume.await_args_list))
+        self.mute.assert_any_await(True)
 
     async def test_account_switch_that_never_plays_hands_back(self):
         with mock.patch.object(app, "RECEIVER_PAUSE_END_SECONDS", 0.01):
@@ -242,31 +250,79 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
 
     # ── volume ─────────────────────────────────────────────────────────
 
-    async def test_volume_reset_once_per_session(self):
-        order = []
-        self.spotify.set_volume.side_effect = lambda v: order.append(("set", v)) or True
-        real_ev = self.ev
+    def muted(self):
+        """The output's mute state as the app last set it (None: never)."""
+        return self.mute.await_args.args[0] if self.mute.await_args else None
 
-        async def ev(type_, **msg):
-            order.append((type_, msg.get("status") or msg.get("volume")))
-            await real_ev(type_, **msg)
+    async def test_session_start_mutes_until_volume_settles(self):
+        # Seen on the Pi: the phone's 100% came ~0.25 s *after* playing.
+        await self.ev("device_changed", is_active=True)
+        self.assertIs(self.muted(), True)
+        await self.ev("playback_changed", status="buffering")
+        await self.ev("playback_changed", status="playing")
+        self.spotify.set_volume.assert_awaited_once_with(25)
+        self.assertIs(self.muted(), True)
+        await self.ev("volume_changed", volume=100)
+        self.assertEqual(self.spotify.set_volume.await_count, 2)
+        self.spotify.set_volume.assert_awaited_with(25)
+        self.assertIs(self.muted(), True)
+        await asyncio.sleep(0.06)
+        self.assertIs(self.muted(), False)
 
-        self.ev = ev
+    async def test_phone_volume_before_playing_is_corrected_at_once(self):
+        await self.ev("device_changed", is_active=True)
+        await self.ev("volume_changed", volume=100)
+        self.spotify.set_volume.assert_awaited_once_with(25)
+        self.assertIs(self.muted(), True)
+
+    async def test_our_own_volume_echo_is_not_reset_again(self):
+        await self.ev("device_changed", is_active=True)
+        await self.ev("volume_changed", volume=25)
+        self.spotify.set_volume.assert_not_awaited()
+
+    async def test_volume_changes_after_settling_are_left_alone(self):
         await self.start_session(phone_volume=100)
-        # After the phone's level and the first playing, not before.
-        sets = [i for i, o in enumerate(order) if o[0] == "set"]
-        self.assertEqual(len(sets), 1)
-        self.assertEqual(order[sets[0]], ("set", 25))
-        self.assertLess(order.index(("volume_changed", 100)), sets[0])
-        self.assertLess(order.index(("playback_changed", "playing")), sets[0])
+        await asyncio.sleep(0.06)
+        self.assertIs(self.muted(), False)
+        self.spotify.set_volume.reset_mock()
+        await self.ev("volume_changed", volume=60)  # someone turns it up
         await self.pause()
         await self.resume()
         await self.skip(spotify_item(uri="spotify:track:2"))
-        self.spotify.set_volume.assert_awaited_once_with(25)
-        # A later session resets again.
+        self.spotify.set_volume.assert_not_awaited()
+        self.assertIs(self.muted(), False)
+
+    async def test_each_session_mutes_and_resets_again(self):
+        await self.start_session(phone_volume=100)
+        await asyncio.sleep(0.06)
         await self.go_inactive()
-        await self.start_session()
-        self.assertEqual(self.spotify.set_volume.await_count, 2)
+        self.spotify.set_volume.reset_mock()
+        self.mute.reset_mock()
+        await self.start_session(phone_volume=80)
+        self.mute.assert_any_await(True)
+        self.assertTrue(self.spotify.set_volume.await_args_list)
+        self.assertTrue(all(c.args == (25,) for c in self.spotify.set_volume.await_args_list))
+
+    async def test_session_ending_before_settling_unmutes(self):
+        await self.ev("device_changed", is_active=True)
+        await self.go_inactive()
+        self.assertIs(self.muted(), False)
+        self.spotify.set_volume.reset_mock()
+        await asyncio.sleep(0.06)
+        await self.ev("volume_changed", volume=100)
+        self.spotify.set_volume.assert_not_awaited()
+
+    async def test_reconnect_unmutes(self):
+        await self.ev("device_changed", is_active=True)
+        await app.on_spotify_disconnect()
+        await app.on_spotify_connect()
+        self.assertIs(self.muted(), False)
+
+    async def test_mute_without_pipewire_is_harmless(self):
+        with mock.patch.object(app, "SOLOIST_RUNTIME_DIR", "/nonexistent"), \
+             mock.patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError):
+            with self.assertLogs(app.log, "WARNING"):
+                await self.real_set_muted(True)  # logs, doesn't raise
 
     async def test_skip_does_not_reset_volume(self):
         await self.start_session()
@@ -323,6 +379,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
     async def test_reconnect_before_first_playing_does_not_reset_volume(self):
         await self.ev("device_changed", is_active=True)
         await self.ev("volume_changed", volume=100)
+        self.spotify.set_volume.reset_mock()
         await app.on_spotify_disconnect()
         await self.snapshot(True, "buffering")
         await self.resume()
