@@ -1,5 +1,7 @@
 import asyncio
 import json
+import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -10,7 +12,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend import nts, resolver, state
+from backend import nts, recent, recent_decks, resolver, state
 from backend.backlight import BacklightDimmer
 from backend.encoder import EncoderEvent, make_encoder
 from backend.player import Player
@@ -45,6 +47,12 @@ PAUSE_AUTO_STOP_SECONDS = 15 * 60.0
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
+# RECENT LISTENS layout: "none" (one newest-first list, default) or
+# "genre" (genre → subgenre → episodes). Read once at startup.
+RECENT_GROUPING = recent_decks.grouping_from_env(os.getenv("NTS_RECENT_GROUPING"))
+
+log = logging.getLogger(__name__)
+
 connections: set[WebSocket] = set()
 player = Player()
 encoder = make_encoder()
@@ -58,6 +66,10 @@ dimmer = BacklightDimmer(on_idle=on_screen_dimmed)
 
 # article path -> soundcloud url, populated as episode decks are built
 _episode_audio: dict[str, str] = {}
+
+# article path -> {"location", "genre_ids"}, captured as episode decks are
+# built so a play can be recorded in Recent Listens without another fetch.
+_episode_info: dict[str, dict] = {}
 
 # card_id -> {"title", "subtitle", "artwork"} for now_playing display.
 _card_meta: dict[str, dict] = {}
@@ -239,6 +251,10 @@ async def on_mpv_event(event: dict) -> None:
         if now_playing["state"] != "playing":
             now_playing["state"] = "playing"
             now_playing.pop("error_message", None)
+            # Count a listen only once audio actually starts, so a play
+            # that fails to resolve never shows up in Recent Listens.
+            if now_playing.get("card_kind") == "episode" and now_playing.get("card_id"):
+                asyncio.create_task(_record_listen(now_playing["card_id"]))
             await push_now_playing()
         return
     if name == "end-file":
@@ -529,14 +545,16 @@ async def lifespan(_app: FastAPI):
     await _refresh_schedule()
     _apply_episodes()
     schedule_task = asyncio.create_task(_live_schedule_loop())
+    recent_task = asyncio.create_task(_recent_refresh_loop())
     try:
         yield
     finally:
-        schedule_task.cancel()
-        try:
-            await schedule_task
-        except asyncio.CancelledError:
-            pass
+        for task in (schedule_task, recent_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await dimmer.shutdown()
         await player.shutdown()
 
@@ -740,6 +758,7 @@ def resolve_play_url(card_id: Optional[str]) -> Optional[str]:
                 data = nts.episode(path)
             except Exception:
                 return None
+            _episode_info.setdefault(path, _episode_info_from(data))
             sources = data.get("audio_sources") or []
             if sources:
                 soundcloud_url = sources[0].get("url")
@@ -772,6 +791,8 @@ def build_deck(deck_id: Optional[str], offset: int = 0) -> dict:
         )
     if deck_id and (deck_id.startswith("episodes:genre:") or deck_id.startswith("episodes:mood:")):
         return _build_episodes_deck(deck_id, offset)
+    if recent_decks.is_recent_deck(deck_id):
+        return _build_recent_deck(deck_id)
     return {"deck_id": deck_id, "cards": [], "error": "unknown deck"}
 
 
@@ -841,7 +862,8 @@ def _build_root_deck() -> dict:
 
 def _build_explore_deck() -> dict:
     """Top-level grouping page for everything that isn't a live channel
-    or the now-playing display: mixtapes, moods, picks, latest, genres.
+    or the now-playing display: mixtapes, moods, picks, latest, genres,
+    recent listens. The UIs show these two to a page, in order.
 
     Each card carries a representative artwork URL pulled from its target
     deck — gives the EXPLORE banners distinct backgrounds. nts.* calls
@@ -882,6 +904,11 @@ def _build_explore_deck() -> dict:
         )
     except Exception:
         moods_art = None
+    try:
+        # The newest listen's artwork; None (pattern bg) when there are none.
+        recent_art = next((l["artwork"] for l in recent.listens() if l.get("artwork")), None)
+    except Exception:
+        recent_art = None
 
     return {
         "deck_id": "explore",
@@ -890,6 +917,8 @@ def _build_explore_deck() -> dict:
             {"id": "enter:moods",     "label": "Moods",     "subtitle": "Set the tone",                "kind": "enter-deck", "deck": "moods",     "artwork": moods_art},
             {"id": "enter:nts-picks", "label": "NTS Picks", "subtitle": "Staff favourites",            "kind": "enter-deck", "deck": "nts-picks", "artwork": picks_art},
             {"id": "enter:latest",    "label": "Latest",    "subtitle": "Recently added",              "kind": "enter-deck", "deck": "latest",    "artwork": latest_art},
+            {"id": "enter:genres",    "label": "Genres",    "subtitle": "Browse by sound",             "kind": "enter-deck", "deck": "genres",    "artwork": None},
+            {"id": "enter:recent",    "label": "Recent Listens", "subtitle": "Played this week",       "kind": "enter-deck", "deck": "recent",    "artwork": recent_art},
         ],
     }
 
@@ -1040,6 +1069,7 @@ def _normalize_collection_item(r: dict) -> dict:
             "large": media.get("background_large"),
         },
         "audio_sources": r.get("audio_sources") or [],
+        "genres": r.get("genres") or [],
     }
 
 
@@ -1126,6 +1156,11 @@ def _episode_card(r: dict) -> dict:
     parts = [p for p in (r.get("local_date") or "", r.get("location") or "") if p]
     subtitle = " · ".join(parts)
     artwork = _episode_artwork(r.get("image") or {})
+    if path:
+        _episode_info[path] = {
+            "location": r.get("location") or "",
+            "genre_ids": [g["id"] for g in r.get("genres") or [] if g.get("id")],
+        }
     sources = r.get("audio_sources") or []
     if sources:
         url = sources[0].get("url")
@@ -1147,3 +1182,147 @@ def _episode_card(r: dict) -> dict:
         "artwork": artwork,
         "kind": "unplayable",
     }
+
+
+# ── Recent Listens ────────────────────────────────────────────────
+
+
+def _episode_info_from(data: dict) -> dict:
+    """Recording details from a full /shows/<show>/episodes/<ep> response."""
+    media = data.get("media") or {}
+    return {
+        "location": data.get("location_long") or data.get("location_short") or "",
+        "genre_ids": [g["id"] for g in data.get("genres") or [] if g.get("id")],
+        "title": data.get("name") or "",
+        "artwork": media.get("background_medium_large") or media.get("background_large"),
+    }
+
+
+def _fetch_episode_info(path: str) -> Optional[dict]:
+    """Fallback when an episode was played without passing through a deck
+    we built (so _episode_info has nothing for it). None on failure, so
+    the caller doesn't cache an empty result."""
+    try:
+        return _episode_info_from(nts.episode(path))
+    except Exception:
+        return None
+
+
+async def _record_listen(card_id: str) -> None:
+    try:
+        path = card_id[len("episode:"):]
+        meta = _card_meta.get(card_id) or {}
+        info = _episode_info.get(path)
+        if info is None or not (meta.get("title") or info.get("title")):
+            fetched = await asyncio.to_thread(_fetch_episode_info, path)
+            if fetched is not None:
+                # Keep anything a deck already told us; fill in the rest.
+                info = {**fetched, **{k: v for k, v in (info or {}).items() if v}}
+                _episode_info[path] = info
+        info = info or {}
+        # Empty values are fine: recent.record keeps what an earlier listen
+        # stored rather than overwriting it with blanks.
+        await asyncio.to_thread(
+            recent.record,
+            path,
+            meta.get("title") or info.get("title") or "",
+            meta.get("artwork") or info.get("artwork"),
+            info.get("location") or "",
+            info.get("genre_ids") or [],
+        )
+        await broadcast_recent_decks()
+    except Exception:
+        log.exception("recording recent listen failed for %s", card_id)
+
+
+def _recent_taxonomy() -> dict:
+    try:
+        return nts.genres()
+    except Exception:
+        return {}
+
+
+def _recent_deck_from(deck_id: str, listens: list[dict], taxonomy: dict) -> dict:
+    deck = recent_decks.build(
+        deck_id, listens, taxonomy, RECENT_GROUPING, datetime.now().astimezone()
+    )
+    # Prime play metadata so playing from Recent shows title/artwork on
+    # Now Playing and re-records with genres, even after a restart. Only
+    # where nothing is known yet: the Recent subtitle ("Listened today")
+    # must not replace another deck's air-date line on Now Playing.
+    by_path = {l["path"]: l for l in listens}
+    for card in deck["cards"]:
+        if card.get("kind") != "play":
+            continue
+        listen = by_path.get(card["id"][len("episode:"):])
+        if listen is None:
+            continue
+        # Blank stored fields (an earlier fetch failed) are left unprimed
+        # so the next play fetches the episode again.
+        if listen["title"]:
+            _card_meta.setdefault(card["id"], {
+                "title": listen["title"],
+                "subtitle": listen["location"],
+                "artwork": listen["artwork"],
+            })
+        if listen["genre_ids"]:
+            _episode_info.setdefault(listen["path"], {
+                "location": listen["location"],
+                "genre_ids": listen["genre_ids"],
+            })
+    return deck
+
+
+# Every recent* deck id a client has asked for or been sent. A UI keeps
+# its copy of a deck until that id is sent again, so a deck that empties
+# (its listens aged out) must still be re-sent, as the empty state.
+_recent_served_ids: set[str] = set()
+
+
+def _build_recent_deck(deck_id: str) -> dict:
+    _recent_served_ids.add(deck_id)
+    return _recent_deck_from(deck_id, recent.listens(), _recent_taxonomy())
+
+
+def _build_all_recent_decks() -> list[dict]:
+    listens = recent.listens()
+    taxonomy = _recent_taxonomy()
+    current = recent_decks.all_deck_ids(listens, taxonomy, RECENT_GROUPING)
+    ids = current + sorted(_recent_served_ids.difference(current))
+    _recent_served_ids.update(current)
+    return [_recent_deck_from(d, listens, taxonomy) for d in ids]
+
+
+async def broadcast_recent_decks() -> None:
+    """Push every Recent Listens deck to all clients after a new listen.
+    Both UIs re-render any deck they're showing when its data arrives,
+    so this keeps the page current without the UI asking."""
+    decks = await asyncio.to_thread(_build_all_recent_decks)
+    for deck in decks:
+        await broadcast({"type": "deck_data", "offset": 0, **deck})
+    # The Recent Listens explore card shows the newest listen's artwork.
+    await broadcast_explore_deck()
+
+
+async def broadcast_explore_deck() -> None:
+    deck = await asyncio.to_thread(_build_explore_deck)
+    await broadcast({"type": "deck_data", "offset": 0, **deck})
+
+
+async def _recent_refresh_loop() -> None:
+    """Re-send the Recent decks when they change on their own: at local
+    midnight ("Listened today" becomes a weekday) and when the oldest
+    listen passes the retention window. New listens broadcast directly."""
+    while True:
+        try:
+            listens = await asyncio.to_thread(recent.listens)
+            wait = recent_decks.seconds_until_refresh(
+                listens, datetime.now().astimezone(), recent.RETENTION_SECONDS
+            )
+            await asyncio.sleep(wait)
+            await broadcast_recent_decks()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("recent listens refresh failed")
+            await asyncio.sleep(SCHEDULE_RETRY_INTERVAL)

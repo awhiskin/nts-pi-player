@@ -171,6 +171,19 @@ After reboot the Pi autologins, starts X, openbox runs the autostart, and Chromi
 
 ---
 
+## Recent Listens
+
+RECENT LISTENS, on the last EXPLORE page next to GENRES, lists the archive episodes played in the past week. An episode counts once its audio starts. Live channels and Infinite Mixtapes aren't recorded. The history lives in `~/.nts-pi-player/recent.db`, and anything older than 7 days is dropped.
+
+`NTS_RECENT_GROUPING` sets the layout:
+
+- `none` (the default): one list of episodes, newest listen first.
+- `genre`: genre → subgenre → episodes, each level ordered by your most recent listen. Each genre also has an "All <genre>" list, and episodes with no recognised genre go under "Other".
+
+To change it, add `Environment=NTS_RECENT_GROUPING=genre` to the service (`sudo systemctl edit nts-pi-player`) and restart it.
+
+---
+
 ## Audio output
 
 The backend picks the output device itself when it starts (`backend/player.py`), by card *name*. ALSA's default can't be trusted here: it's often pinned by card *number* (e.g. in `~/.asoundrc`), and card numbers change between boots. The order of preference:

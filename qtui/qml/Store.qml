@@ -29,7 +29,7 @@ QtObject {
     readonly property var deckLabels: ({
         "live": "LIVE", "mixtapes": "MIXTAPES", "moods": "MOODS",
         "nts-picks": "NTS PICKS", "latest": "LATEST", "genres": "GENRES",
-        "explore": "EXPLORE"
+        "explore": "EXPLORE", "recent": "RECENT LISTENS"
     })
 
     function cards(deckId) {

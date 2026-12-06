@@ -35,7 +35,7 @@ Window {
         { id: "channel-2",   kind: "channel",     label: "CHANNEL 2", deck: "live", channelId: "channel-2" },
         { id: "explore-1",   kind: "explore",     label: "EXPLORE",   deck: "explore", slice: [0, 2] },
         { id: "explore-2",   kind: "explore",     label: "EXPLORE",   deck: "explore", slice: [2, 4] },
-        { id: "genres",      kind: "list",        label: "GENRES",    deck: "genres" }
+        { id: "explore-3",   kind: "explore",     label: "EXPLORE",   deck: "explore", slice: [4, 6] }
     ]
 
     // ── navigation state ────────────────────────────────────────
@@ -449,16 +449,7 @@ Window {
                 Slot { slot: 2; ChannelPage { anchors.fill: parent; channelId: "channel-2" } }
                 Slot { slot: 3; ExplorePage { anchors.fill: parent; sliceStart: 0; sliceEnd: 2; focused: win.cursorFor("explore-1") } }
                 Slot { slot: 4; ExplorePage { anchors.fill: parent; sliceStart: 2; sliceEnd: 4; focused: win.cursorFor("explore-2") } }
-                Slot {
-                    slot: 5
-                    ListPage {
-                        anchors.fill: parent
-                        deckId: "genres"
-                        title: "GENRES"
-                        subtitle: "SELECT A GENRE"
-                        focused: win.cursorFor("genres")
-                    }
-                }
+                Slot { slot: 5; ExplorePage { anchors.fill: parent; sliceStart: 4; sliceEnd: 6; focused: win.cursorFor("explore-3") } }
             }
         }
 

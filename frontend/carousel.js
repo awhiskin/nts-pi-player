@@ -32,15 +32,13 @@ const TOP_PAGES = [
   // its own channel full-page via channelId.
   { id: "channel-1",   kind: "channel",     label: "CHANNEL 1", deck: "live", channelId: "channel-1" },
   { id: "channel-2",   kind: "channel",     label: "CHANNEL 2", deck: "live", channelId: "channel-2" },
-  // EXPLORE is split across two pages of two banner cards each.
-  // Both read from the single backend "explore" deck and slice into
-  // it via [start, end) so server-side stays simple.
+  // EXPLORE is split across three pages of two banner cards each.
+  // All read from the single backend "explore" deck and slice into
+  // it via [start, end) so server-side stays simple. The last page is
+  // GENRES + RECENT LISTENS; both drill into list decks.
   { id: "explore-1",   kind: "explore",     label: "EXPLORE",   deck: "explore", slice: [0, 2] },
   { id: "explore-2",   kind: "explore",     label: "EXPLORE",   deck: "explore", slice: [2, 4] },
-  // GENRES at the top level is a flat list (drill-in to specific
-  // genres). It paginates differently from a banner page would, and
-  // 35+ genres can't fit as banners anyway.
-  { id: "genres",      kind: "list",        label: "GENRES",    deck: "genres" },
+  { id: "explore-3",   kind: "explore",     label: "EXPLORE",   deck: "explore", slice: [4, 6] },
 ];
 
 const DECK_LABELS = {
@@ -51,6 +49,7 @@ const DECK_LABELS = {
   latest: "LATEST",
   genres: "GENRES",
   explore: "EXPLORE",
+  recent: "RECENT LISTENS",
 };
 
 // Cards visible on a specific top page — applies any slice the page
@@ -1028,7 +1027,6 @@ function withLoadingMore(cards, meta) {
 }
 
 function subtitleForPage(page, cards) {
-  if (page.id === "genres") return "SELECT A GENRE";
   return "";
 }
 

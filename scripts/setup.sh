@@ -75,6 +75,8 @@ Type=simple
 User=${USER_NAME}
 WorkingDirectory=${REPO_DIR}
 Environment=PATH=${REPO_DIR}/.venv/bin:/usr/local/bin:/usr/bin:/bin
+# Recent Listens layout: none (default, one flat list) or genre.
+# Environment=NTS_RECENT_GROUPING=genre
 ExecStart=${REPO_DIR}/.venv/bin/uvicorn backend.app:app --host 0.0.0.0 --port 8000
 Restart=on-failure
 RestartSec=2
