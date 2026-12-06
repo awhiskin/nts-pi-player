@@ -44,7 +44,7 @@ fi
 SPOTIFY_VOLUME="$((10#${SPOTIFY_VOLUME}))"
 
 step "Caching sudo credentials (you may be prompted once)"
-sudo -v
+sudo -n true 2>/dev/null || sudo -v
 
 # --- 1. apt packages ---------------------------------------------------------
 
