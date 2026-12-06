@@ -1,11 +1,13 @@
 import QtQuick
 import "."
 
-// Full-screen notice while the Pi is an AirPlay speaker (Store.receiver,
-// from the backend's `receiver` message). Laid out like Now Playing:
-// cover art full-bleed under a scrim, text bottom-left. The Pi isn't
-// interactive while this is up: the backend stops forwarding encoder
-// input, and this swallows any pointer input.
+// Full-screen notice while the Pi is an AirPlay or Spotify speaker
+// (Store.receiver, from the backend's `receiver` message). Laid out like
+// Now Playing: cover art full-bleed under a scrim, text bottom-left. The
+// backend doesn't forward encoder input while this is up (for Spotify it
+// turns the knob into volume and pause/play itself), and this swallows
+// any pointer input. Spotify's volume shows in a bar, like NTS's, when it
+// changes.
 Item {
     id: root
     // http://host:port of the backend, for the cover-art URL.
@@ -19,6 +21,17 @@ Item {
     opacity: active ? 1 : 0
     visible: opacity > 0
     Behavior on opacity { NumberAnimation { duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+
+    // Spotify's volume (null otherwise). The bar shows when it changes
+    // while the overlay is up, not when the overlay first appears.
+    readonly property var volume: rx.volume
+    property var shownVolume: null
+    onVolumeChanged: {
+        const changed = active && shownVolume !== null && volume !== null && volume !== shownVolume
+        shownVolume = active ? volume : null
+        if (changed) volumeBar.peek()
+    }
+    onActiveChanged: if (!active) { shownVolume = null; volumeBar.shown = false }
 
     MouseArea {
         anchors.fill: parent
@@ -82,6 +95,46 @@ Item {
             font.letterSpacing: -0.01 * px
             elide: Text.ElideRight
             color: Theme.paperDim
+        }
+    }
+
+    // ── volume bar (same look as Main.qml's volume peek) ────────
+    Item {
+        id: volumeBar
+        x: Theme.pagePadX
+        width: root.width - Theme.pagePadX * 2
+        height: 20
+        property bool shown: false
+        y: root.height - 14 - height + (shown ? 0 : 12)
+        opacity: shown ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+        Behavior on y { NumberAnimation { duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+        readonly property int vol: root.shownVolume !== null ? root.shownVolume : 0
+
+        function peek() { shown = true; volumeTimer.restart() }
+        Timer { id: volumeTimer; interval: 750; onTriggered: volumeBar.shown = false }
+
+        Rectangle {
+            anchors.left: parent.left
+            anchors.right: volumeLabel.left
+            anchors.rightMargin: 16
+            anchors.verticalCenter: parent.verticalCenter
+            height: 2
+            color: Theme.paperFaint
+            Rectangle {
+                height: parent.height
+                width: parent.width * volumeBar.vol / 100
+                color: Theme.paper
+                Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
+            }
+        }
+        MetaLabel {
+            id: volumeLabel
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(64, implicitWidth)
+            horizontalAlignment: Text.AlignRight
+            text: "VOL " + volumeBar.vol
         }
     }
 }

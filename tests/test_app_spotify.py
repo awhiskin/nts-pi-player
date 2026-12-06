@@ -21,7 +21,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         self.wait_free = mock.AsyncMock(return_value=True)
         self.owner = mock.Mock(return_value=None)
         self.spotify = mock.Mock()
-        for name in ("deactivate", "pause", "set_volume"):
+        for name in ("deactivate", "pause", "play", "set_volume"):
             setattr(self.spotify, name, mock.AsyncMock(return_value=True))
         self.spotify.active = False
         self.spotify.status = ""
@@ -42,6 +42,8 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(app, "_spotify_was_active", False),
             mock.patch.object(app, "_spotify_volume_reset_pending", False),
             mock.patch.object(app, "_spotify_settle_task", None),
+            mock.patch.object(app, "_spotify_knob_at", None),
+            mock.patch.object(app, "_spotify_target_volume", 25),
             mock.patch.object(app, "SPOTIFY_SETTLE_SECONDS", 0.02),
             mock.patch.object(app, "_set_spotify_muted", self.mute),
             mock.patch.object(app, "_spotify_art_tasks", set()),
@@ -330,6 +332,123 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         await self.skip(spotify_item(title="Next", uri="spotify:track:2"))
         self.spotify.set_volume.assert_not_awaited()
         self.assertEqual(app.receiver_state.message()["title"], "Next")
+
+    # ── knob ───────────────────────────────────────────────────────────
+
+    async def settled_session(self, phone_volume=50):
+        await self.start_session(phone_volume=phone_volume)
+        await asyncio.sleep(0.06)  # past SPOTIFY_SETTLE_SECONDS
+        self.spotify.set_volume.reset_mock()
+        self.broadcast.reset_mock()
+
+    async def turn(self, direction, times=1):
+        for _ in range(times):
+            await app.on_encoder_event({"event": "rotate", "direction": direction, "velocity": 1})
+
+    def last_receiver(self):
+        return broadcasts_of(self.broadcast, "receiver")[-1]
+
+    async def test_knob_turn_steps_spotify_volume(self):
+        await self.settled_session()
+        await self.turn("cw")
+        self.spotify.set_volume.assert_awaited_with(30)
+        self.assertEqual(self.last_receiver()["volume"], 30)
+        await self.turn("cw", 2)
+        self.spotify.set_volume.assert_awaited_with(40)
+        await self.turn("ccw")
+        self.spotify.set_volume.assert_awaited_with(35)
+        # The knob doesn't reach the UIs (no navigation underneath).
+        self.assertEqual(broadcasts_of(self.broadcast, "encoder"), [])
+
+    async def test_knob_volume_clamps(self):
+        await self.settled_session()
+        await self.turn("ccw", 8)
+        self.spotify.set_volume.assert_awaited_with(0)
+        self.assertEqual(self.last_receiver()["volume"], 0)
+        await self.turn("cw", 25)
+        self.spotify.set_volume.assert_awaited_with(100)
+
+    async def test_knob_starts_from_the_phones_volume(self):
+        await self.settled_session()
+        await self.ev("volume_changed", volume=62)  # turned on the phone
+        self.assertEqual(self.last_receiver()["volume"], 62)
+        await self.turn("cw")
+        self.spotify.set_volume.assert_awaited_with(67)
+
+    async def test_late_echo_of_a_knob_step_doesnt_pull_it_back(self):
+        await self.settled_session()
+        await self.turn("cw", 2)  # 30, then 35
+        await self.ev("volume_changed", volume=30)  # Soloist's echo of the first
+        self.assertEqual(self.last_receiver()["volume"], 35)
+        await self.turn("cw")
+        self.spotify.set_volume.assert_awaited_with(40)
+
+    async def test_phone_volume_shows_again_after_knob_goes_quiet(self):
+        with mock.patch.object(app, "SPOTIFY_KNOB_QUIET_SECONDS", 0.02):
+            await self.settled_session()
+            await self.turn("cw")
+            await asyncio.sleep(0.04)
+            await self.ev("volume_changed", volume=70)
+            self.assertEqual(self.last_receiver()["volume"], 70)
+
+    async def test_knob_press_pauses_and_resumes(self):
+        await self.settled_session()
+        await app.on_encoder_event({"event": "click"})
+        self.spotify.pause.assert_awaited_once()
+        self.spotify.play.assert_not_awaited()
+        await self.pause()
+        await app.on_encoder_event({"event": "click"})
+        self.spotify.play.assert_awaited_once()
+
+    async def test_knob_other_press_events_do_nothing(self):
+        await self.settled_session()
+        for event in ("press_start", "press_end", "back"):
+            await app.on_encoder_event({"event": event})
+        self.spotify.pause.assert_not_awaited()
+        self.spotify.play.assert_not_awaited()
+        self.spotify.set_volume.assert_not_awaited()
+
+    async def test_knob_turn_while_settling_changes_the_target(self):
+        await self.ev("device_changed", is_active=True)
+        await self.ev("playback_changed", status="playing")
+        self.spotify.set_volume.reset_mock()
+        await self.turn("cw")  # 25 -> 30
+        self.spotify.set_volume.assert_awaited_once_with(30)
+        self.assertEqual(self.last_receiver()["volume"], 30)
+        self.assertIs(self.muted(), True)  # still settling
+        # The phone's own level arrives after the turn: set back to 30.
+        await self.ev("volume_changed", volume=100)
+        self.spotify.set_volume.assert_awaited_with(30)
+        self.assertEqual(self.last_receiver()["volume"], 30)
+        await asyncio.sleep(0.06)
+        self.assertIs(self.muted(), False)
+        self.assertTrue(all(c.args == (30,) for c in self.spotify.set_volume.await_args_list))
+
+    async def test_knob_turn_before_playing_sets_the_first_play_volume(self):
+        await self.ev("device_changed", is_active=True)
+        await self.turn("ccw")  # 25 -> 20
+        self.spotify.set_volume.reset_mock()
+        await self.ev("playback_changed", status="playing")
+        self.spotify.set_volume.assert_awaited_once_with(20)
+
+    async def test_receiver_shows_start_volume_while_settling(self):
+        await self.ev("device_changed", is_active=True)
+        await self.ev("volume_changed", volume=100)  # the phone's, reset
+        self.assertEqual(self.last_receiver()["volume"], 25)
+
+    async def test_session_end_forgets_the_volume(self):
+        await self.settled_session()
+        await self.go_inactive()
+        self.assertIsNone(app.receiver_state.spotify_volume)
+
+    async def test_knob_still_ignored_for_airplay(self):
+        app.receiver_state.source = "airplay"
+        await self.turn("cw")
+        await app.on_encoder_event({"event": "click"})
+        self.spotify.set_volume.assert_not_awaited()
+        self.spotify.pause.assert_not_awaited()
+        self.assertEqual(broadcasts_of(self.broadcast, "encoder"), [])
+        self.assertIsNone(app.receiver_state.message()["volume"])
 
     async def test_start_volume_from_env_clamped(self):
         self.assertEqual(app._spotify_start_volume("40"), 40)

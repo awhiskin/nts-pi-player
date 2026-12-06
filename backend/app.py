@@ -83,6 +83,11 @@ def _spotify_start_volume(value: Optional[str]) -> int:
 # `playing` is set back to this, then the output is unmuted.
 SPOTIFY_START_VOLUME = _spotify_start_volume(os.getenv("NTS_SPOTIFY_VOLUME"))
 SPOTIFY_SETTLE_SECONDS = 1.0
+# The knob steps Spotify's volume by this much. Volume reports from Soloist
+# are ignored for SPOTIFY_KNOB_QUIET_SECONDS after a turn: they're echoes
+# of earlier steps and would pull the count back.
+SPOTIFY_KNOB_STEP = 5
+SPOTIFY_KNOB_QUIET_SECONDS = 1.0
 # Soloist's private PipeWire (see scripts/setup.sh): where wpctl finds it.
 SOLOIST_RUNTIME_DIR = os.getenv("NTS_SOLOIST_RUNTIME_DIR", "/run/nts-soloist")
 
@@ -216,6 +221,11 @@ async def on_encoder_event(event: EncoderEvent) -> None:
     # activity. Keeping the dim gate tied to physical-only meant the UI
     # would advance under remote input while the screen stayed dark.
     dimmer.on_activity()
+    if receiver_state.source == "spotify":
+        # Spotify: turn = volume, press = pause/play. Nothing reaches the
+        # UIs, so nothing navigates underneath the overlay.
+        await _spotify_knob(event)
+        return
     if receiver_state.source:
         # Receiving AirPlay: the Pi is just a speaker. Input wakes the
         # screen but doesn't reach the UIs.
@@ -356,10 +366,15 @@ async def on_metadata_item(type_: str, code: str, data: bytes) -> None:
 # updates before handing us the event, so we can tell a session starting.
 _spotify_was_active: Optional[bool] = None
 # A session started and its volume hasn't settled yet: the output is muted
-# and any volume the phone sends is set back to SPOTIFY_START_VOLUME.
+# and any volume the phone sends is set back to _spotify_target_volume.
 _spotify_volume_reset_pending = False
+# The level a settling session is held at: SPOTIFY_START_VOLUME, moved by
+# the knob if someone turns it meanwhile.
+_spotify_target_volume = 25
 # Ends the settling SPOTIFY_SETTLE_SECONDS after the first `playing`.
 _spotify_settle_task: Optional[asyncio.Task] = None
+# When the knob last changed Spotify's volume (loop time), or None.
+_spotify_knob_at: Optional[float] = None
 # Cover-art downloads in flight (held so they aren't garbage-collected).
 _spotify_art_tasks: set[asyncio.Task] = set()
 
@@ -390,9 +405,10 @@ def _cancel_spotify_settle() -> None:
 
 async def _start_spotify_settling() -> None:
     """A session started: mute until its volume settles."""
-    global _spotify_volume_reset_pending
+    global _spotify_volume_reset_pending, _spotify_target_volume
     _cancel_spotify_settle()
     _spotify_volume_reset_pending = True
+    _spotify_target_volume = SPOTIFY_START_VOLUME
     await _set_spotify_muted(True)
 
 
@@ -410,6 +426,50 @@ async def _settle_after_playing() -> None:
     await asyncio.sleep(SPOTIFY_SETTLE_SECONDS)
     _spotify_volume_reset_pending = False
     await _set_spotify_muted(False)
+
+
+async def _spotify_knob(event: EncoderEvent) -> None:
+    global _spotify_knob_at, _spotify_target_volume
+    kind = event.get("event")
+    if kind == "rotate":
+        step = SPOTIFY_KNOB_STEP if event.get("direction") == "cw" else -SPOTIFY_KNOB_STEP
+        if _spotify_volume_reset_pending:
+            current = _spotify_target_volume
+        else:
+            current = receiver_state.spotify_volume
+            if current is None:
+                current = SPOTIFY_START_VOLUME
+        volume = max(0, min(100, current + step))
+        if _spotify_volume_reset_pending:
+            # Still settling: this becomes the level the phone's own is
+            # set back to.
+            _spotify_target_volume = volume
+        _spotify_knob_at = asyncio.get_running_loop().time()
+        receiver_state.spotify_volume = volume
+        await push_receiver()
+        await spotify.set_volume(volume)
+    elif kind == "click":
+        if spotify.status in ("playing", "buffering"):
+            await spotify.pause()
+        else:
+            await spotify.play()
+
+
+async def _note_spotify_volume(volume) -> None:
+    """A volume report from Soloist (the phone, or an echo of ours)."""
+    if not isinstance(volume, int):
+        return
+    if _spotify_volume_reset_pending:
+        volume = _spotify_target_volume  # about to be set back
+    elif (
+        _spotify_knob_at is not None
+        and asyncio.get_running_loop().time() - _spotify_knob_at < SPOTIFY_KNOB_QUIET_SECONDS
+    ):
+        return
+    if receiver_state.spotify_volume != volume:
+        receiver_state.spotify_volume = volume
+        if receiver_state.source == "spotify":
+            await push_receiver()
 
 
 async def _end_spotify_session() -> None:
@@ -447,9 +507,11 @@ async def on_spotify_event(type_: str, msg: dict) -> None:
     if (
         type_ == "volume_changed"
         and _spotify_volume_reset_pending
-        and msg.get("volume") != SPOTIFY_START_VOLUME
+        and msg.get("volume") != _spotify_target_volume
     ):
-        await spotify.set_volume(SPOTIFY_START_VOLUME)
+        await spotify.set_volume(_spotify_target_volume)
+    if type_ in ("volume_changed", "playback_state") and "volume" in msg:
+        await _note_spotify_volume(msg["volume"])
     status = msg.get("status") if type_ in ("playback_state", "playback_changed") else None
     if status in ("playing", "buffering"):
         await receiver_begin("spotify")
@@ -459,7 +521,7 @@ async def on_spotify_event(type_: str, msg: dict) -> None:
             and _spotify_settle_task is None
         ):
             _spotify_settle_task = asyncio.create_task(_settle_after_playing())
-            await spotify.set_volume(SPOTIFY_START_VOLUME)
+            await spotify.set_volume(_spotify_target_volume)
     elif status in ("paused", "idle") and receiver_state.source == "spotify":
         _arm_receiver_pause_end("spotify")
     if type_ in ("track_changed", "playback_state") and isinstance(msg.get("item"), dict):

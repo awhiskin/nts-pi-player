@@ -157,8 +157,9 @@ Notes:
 
 The Pi is also a Spotify Connect speaker, called "Pi Speakers" by default. It runs Spotify Soloist, Spotify's official receiver. Anyone on the same Wi-Fi, with a Free or Premium account, sees it in the device list ("Connect to a device") and can play to it.
 
-- **Spotify takes over,** the same way AirPlay does. Picking the Pi in Spotify stops NTS, the screen shows the track and cover art, and the knob only wakes the screen. About 10 seconds after Spotify stops or pauses, the screen returns to Now Playing with nothing loaded. Starting AirPlay while Spotify plays (or the reverse) switches over to the new one.
-- **Volume is set from the phone,** applied under the DAC maximum level above (100% in Spotify is that maximum). Each time someone starts playing to the Pi it starts at 25%, or `NTS_SPOTIFY_VOLUME` (0–100).
+- **Spotify takes over,** the same way AirPlay does. Picking the Pi in Spotify stops NTS, the screen shows the track and cover art. About 10 seconds after Spotify stops or pauses, the screen returns to Now Playing with nothing loaded. Starting AirPlay while Spotify plays (or the reverse) switches over to the new one.
+- **The knob controls it too:** turn for volume (5% a click, shown on the screen), press to pause or resume. The phone stays in sync. Skipping tracks is from the phone.
+- **Volume** is applied under the DAC maximum level above (100% in Spotify is that maximum). Each time someone starts playing to the Pi it starts at 25%, or `NTS_SPOTIFY_VOLUME` (0–100), silent for about a second while the phone's own level is set back.
 
 Soloist needs an API key, once. Create one with a Spotify Premium account at [developer.spotify.com/dashboard/soloist](https://developer.spotify.com/dashboard/soloist). `scripts/setup.sh` asks for it (the input is hidden) the first time, or takes it from `NTS_SOLOIST_API_KEY`. Soloist stores it in its data directory; later runs keep it unless `NTS_SOLOIST_API_KEY` gives a new one. The prompt is the safer way: a key typed on the command line ends up in your shell history.
 

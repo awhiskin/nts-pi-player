@@ -157,6 +157,13 @@ class CommandTests(SoloistTestCase):
             self.assertTrue(await client.pause())
             self.assertEqual(self.received[0]["command"], "pause")
 
+    async def test_play_sends_play(self):
+        h = self.replying(lambda m: {"type": "command_result", "command": m["command"]})
+        async with self.running(h) as client:
+            await wait_for(lambda: client._ws is not None)
+            self.assertTrue(await client.play())
+            self.assertEqual(self.received, [{"type": "command", "command": "play"}])
+
     async def test_set_volume_sends_volume(self):
         h = self.replying(lambda m: {"type": "command_result", "command": m["command"]})
         async with self.running(h) as client:

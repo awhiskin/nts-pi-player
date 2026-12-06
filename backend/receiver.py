@@ -225,6 +225,8 @@ class ReceiverState:
             "airplay": TrackInfo(),
             "spotify": TrackInfo(),
         }
+        # Spotify's volume (0-100) as the app last knew it; None = unknown.
+        self.spotify_volume: Optional[int] = None
         self._in_bundle = False
 
     def display(self) -> TrackInfo:
@@ -240,6 +242,8 @@ class ReceiverState:
             "artist": t.artist,
             "album": t.album,
             "artwork": f"/receiver/artwork?v={self.source}-{t.art_version}" if t.art else None,
+            # Spotify only: the knob controls it, so the screen shows it.
+            "volume": self.spotify_volume if self.source == "spotify" else None,
         }
 
     def clear(self, source: str) -> None:
@@ -249,6 +253,8 @@ class ReceiverState:
         fresh = TrackInfo()
         fresh.art_version = old.art_version + 1 if old.art else old.art_version
         self.tracks[source] = fresh
+        if source == "spotify":
+            self.spotify_volume = None
 
     def set_art(self, source: str, data: Optional[bytes]) -> None:
         t = self.tracks[source]

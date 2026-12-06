@@ -188,6 +188,9 @@ class SpotifyClient:
             except ValueError:
                 pass
 
+    async def play(self) -> bool:
+        return await self.command("play")
+
     async def pause(self) -> bool:
         return await self.command("pause")
 

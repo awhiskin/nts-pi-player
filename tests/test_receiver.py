@@ -168,7 +168,7 @@ class ReceiverStateTests(unittest.TestCase):
     def test_message_idle(self):
         self.assertEqual(receiver.ReceiverState().message(), {
             "type": "receiver", "source": None, "client": "", "title": "",
-            "artist": "", "album": "", "artwork": None,
+            "artist": "", "album": "", "artwork": None, "volume": None,
         })
 
     def test_bundle_reports_changed_once(self):
