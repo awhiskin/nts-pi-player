@@ -1,68 +1,53 @@
-"""Spotify Connect support (go-librespot).
+"""Spotify Connect support (Spotify Soloist).
 
-A small client for go-librespot's local API: an events WebSocket
-(/events, JSON text frames {"type": ..., "data": {...}}) and a few HTTP
-control calls. No FastAPI here; backend/app.py wires it up. See
-docs/superpowers/specs/2026-12-06-spotify-receiver-design.md.
+A small client for Soloist's local WebSocket API: it receives JSON events
+({"type": ..., ...}) and sends JSON commands ({"type": "command",
+"command": NAME, ...}), each answered by a "command_result" or "error".
+No FastAPI here; backend/app.py wires it up. See
+docs/superpowers/specs/2026-12-06-spotify-soloist-design.md.
 """
 
 import asyncio
 import json
 import logging
 import urllib.request
-from typing import Awaitable, Callable, Optional
+from collections import deque
+from typing import Awaitable, Callable, Deque, Dict, Optional
 
 from websockets.asyncio.client import connect
 
 log = logging.getLogger(__name__)
 
 
-async def _noop_event(type_: str, data: dict) -> None:
+async def _noop_event(type_: str, msg: dict) -> None:
     return None
-
-
-def _http(method: str, url: str, body: Optional[dict], timeout: float):
-    """(status, parsed JSON or None); raises on network errors/non-2xx."""
-    data = None
-    headers = {}
-    if body is not None:
-        data = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        status = resp.status
-    if status == 200 and raw:
-        try:
-            return status, json.loads(raw)
-        except ValueError:
-            return status, None
-    return status, None
 
 
 class SpotifyClient:
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:3678",
+        url: str = "ws://127.0.0.1:3678",
         on_event: Callable[[str, dict], Awaitable[None]] = _noop_event,
         on_connect: Optional[Callable[[], Awaitable[None]]] = None,
         on_disconnect: Optional[Callable[[], Awaitable[None]]] = None,
         retry: float = 3.0,
         timeout: float = 1.5,
     ):
-        self.base_url = base_url.rstrip("/")
-        self.ws_url = (
-            "ws" + self.base_url[len("http"):] + "/events"
-            if self.base_url.startswith("http")
-            else self.base_url + "/events"
-        )
+        self.url = url
         self.on_event = on_event
         self.on_connect = on_connect
-        # Called when an established events connection ends (go-librespot
-        # stopped or crashed), not when a connection attempt fails.
+        # Called when an established connection ends (Soloist stopped or
+        # crashed), not when a connection attempt fails.
         self.on_disconnect = on_disconnect
         self.retry = retry
         self.timeout = timeout
+        # Whether Soloist is the active Spotify Connect device, and its
+        # playback status (idle|playing|paused|buffering). Cleared while
+        # disconnected.
+        self.active = False
+        self.status = ""
+        self._ws = None
+        self._pending: Dict[str, Deque[asyncio.Future]] = {}
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -81,20 +66,43 @@ class SpotifyClient:
     async def _run(self) -> None:
         while True:
             connected = False
+            events: asyncio.Queue = asyncio.Queue()
+            delivery: Optional[asyncio.Task] = None
             try:
-                async with connect(self.ws_url, open_timeout=self.timeout) as ws:
+                async with connect(self.url, open_timeout=self.timeout) as ws:
                     connected = True
+                    self._ws = ws
                     if self.on_connect is not None:
                         try:
                             await self.on_connect()
                         except Exception:
                             log.exception("spotify on_connect failed")
+                    # Events go to on_event from a task of their own, so
+                    # this loop keeps reading while a handler runs: a
+                    # handler that awaits a command still gets its
+                    # command_result.
+                    delivery = asyncio.create_task(self._deliver(events))
                     async for frame in ws:
-                        await self._dispatch(frame)
+                        self._dispatch(frame, events)
             except asyncio.CancelledError:
+                if delivery is not None:
+                    delivery.cancel()
+                    try:
+                        await delivery
+                    except asyncio.CancelledError:
+                        pass
+                self._fail_commands()
+                self._clear_state()
                 raise
             except Exception as e:
-                log.debug("spotify events connection: %s", e)
+                log.debug("spotify connection: %s", e)
+            # Nothing more will be read: fail what's still waiting, then
+            # hand over the events already received before on_disconnect.
+            self._fail_commands()
+            if delivery is not None:
+                events.put_nowait(None)
+                await delivery
+            self._clear_state()
             if connected and self.on_disconnect is not None:
                 try:
                     await self.on_disconnect()
@@ -102,55 +110,88 @@ class SpotifyClient:
                     log.exception("spotify on_disconnect failed")
             await asyncio.sleep(self.retry)
 
-    async def _dispatch(self, frame) -> None:
+    def _fail_commands(self) -> None:
+        self._ws = None
+        for waiters in self._pending.values():
+            for fut in waiters:
+                if not fut.done():
+                    fut.set_result(False)
+        self._pending.clear()
+
+    def _clear_state(self) -> None:
+        self.active = False
+        self.status = ""
+
+    async def _deliver(self, events: asyncio.Queue) -> None:
+        """Hand events to on_event one at a time, in order, until the
+        None that marks the end of the connection."""
+        while True:
+            item = await events.get()
+            if item is None:
+                return
+            type_, msg = item
+            try:
+                await self.on_event(type_, msg)
+            except Exception:
+                log.exception("spotify event handler failed (%s)", type_)
+
+    def _dispatch(self, frame, events: asyncio.Queue) -> None:
         if not isinstance(frame, str):
             return
         try:
             msg = json.loads(frame)
             type_ = msg["type"]
-            data = msg.get("data") or {}
-        except (ValueError, KeyError, TypeError, AttributeError):
-            log.debug("spotify: bad event frame skipped")
+        except (ValueError, KeyError, TypeError):
+            log.debug("spotify: bad frame skipped")
             return
-        try:
-            await self.on_event(type_, data)
-        except Exception:
-            log.exception("spotify event handler failed (%s)", type_)
+        if "is_active" in msg and type_ in (
+            "auth_state", "device_changed", "playback_state"
+        ):
+            self.active = bool(msg["is_active"])
+        if type_ in ("playback_state", "playback_changed") and isinstance(
+            msg.get("status"), str
+        ):
+            self.status = msg["status"]
+        if type_ in ("command_result", "error"):
+            waiters = self._pending.get(msg.get("command"))
+            while waiters:
+                fut = waiters.popleft()
+                if not fut.done():
+                    fut.set_result(type_ == "command_result")
+                    break
+        events.put_nowait((type_, msg))
 
-    async def _call(self, method: str, path: str, body: Optional[dict] = None):
-        """(status, json) or None on any failure."""
+    async def command(self, name: str, **args) -> bool:
+        """True once Soloist confirms `name`; False on error, timeout or
+        when not connected."""
+        ws = self._ws
+        if ws is None:
+            return False
+        fut = asyncio.get_running_loop().create_future()
+        waiters = self._pending.setdefault(name, deque())
+        waiters.append(fut)
         try:
-            return await asyncio.to_thread(
-                _http, method, self.base_url + path, body, self.timeout
+            await ws.send(
+                json.dumps({"type": "command", "command": name, **args})
             )
+            return await asyncio.wait_for(fut, self.timeout)
         except Exception as e:
-            log.debug("spotify %s %s failed: %s", method, path, e)
-            return None
-
-    async def status(self) -> Optional[dict]:
-        res = await self._call("GET", "/status")
-        if res is None or res[0] != 200 or not isinstance(res[1], dict):
-            return None
-        return res[1]
-
-    async def has_session(self) -> bool:
-        return await self.status() is not None
-
-    async def _post(self, path: str, body: Optional[dict] = None) -> bool:
-        res = await self._call("POST", path, body)
-        return res is not None and 200 <= res[0] < 300
+            log.debug("spotify command %s failed: %r", name, e)
+            return False
+        finally:
+            try:
+                waiters.remove(fut)
+            except ValueError:
+                pass
 
     async def pause(self) -> bool:
-        return await self._post("/player/pause")
+        return await self.command("pause")
 
-    async def stop(self) -> bool:
-        return await self._post("/player/stop")
+    async def deactivate(self) -> bool:
+        return await self.command("deactivate")
 
-    async def play(self, uri: str, skip_to_uri: Optional[str] = None) -> bool:
-        body = {"uri": uri}
-        if skip_to_uri is not None:
-            body["skip_to_uri"] = skip_to_uri
-        return await self._post("/player/play", body)
+    async def set_volume(self, volume: int) -> bool:
+        return await self.command("set_volume", volume=volume)
 
 
 def _fetch(url: str, timeout: float, limit: int) -> Optional[bytes]:

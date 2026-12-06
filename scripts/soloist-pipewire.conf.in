@@ -1,0 +1,21 @@
+# nts-pi-player: PipeWire config for Spotify (Soloist), rendered by
+# scripts/setup.sh. Re-running setup overwrites local edits.
+# One sink on the DAC; PipeWire closes it 1 s after playback stops.
+context.properties = {
+    default.clock.rate = 44100
+    default.clock.allowed-rates = [ 44100 48000 ]
+}
+context.objects = [
+    { factory = adapter
+        args = {
+            factory.name     = api.alsa.pcm.sink
+            node.name        = nts_dac
+            node.description = "DAC"
+            media.class      = Audio/Sink
+            api.alsa.path    = "@AUDIO_DEVICE@"
+            audio.channels   = 2
+            audio.position   = [ FL FR ]
+            session.suspend-timeout-seconds = 1
+        }
+    }
+]

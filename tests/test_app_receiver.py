@@ -29,10 +29,10 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.wait_free = mock.AsyncMock(return_value=True)
         self.owner = mock.Mock(return_value=None)
         self.spotify = mock.Mock()
-        for name in ("stop", "pause", "play"):
+        for name in ("deactivate", "pause", "set_volume"):
             setattr(self.spotify, name, mock.AsyncMock(return_value=True))
-        self.spotify.has_session = mock.AsyncMock(return_value=False)
-        self.spotify.status = mock.AsyncMock(return_value=None)
+        self.spotify.active = False
+        self.spotify.status = ""
         patches = [
             mock.patch.object(app, "player", self.player),
             mock.patch.object(app, "broadcast", self.broadcast),
@@ -215,13 +215,13 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.player.play.side_effect = lambda url: order.append("play")
         await app._handle_play("channel-1")
         self.assertEqual(order, ["drop", "play"])
-        self.spotify.stop.assert_not_awaited()
+        self.spotify.deactivate.assert_not_awaited()
         self.assertEqual(self.wait_free.await_args.kwargs.get("allow"), frozenset({"mpv"}))
 
     async def test_play_stops_spotify_holding_dac(self):
-        self.owner.return_value = "go-librespot"
+        self.owner.return_value = "pipewire"
         await app._handle_play("channel-1")
-        self.spotify.stop.assert_awaited()
+        self.spotify.deactivate.assert_awaited()
         self.drop.assert_not_awaited()
         self.assertEqual(self.wait_free.await_args.kwargs.get("allow"), frozenset({"mpv"}))
         self.player.play.assert_awaited_once()
@@ -230,7 +230,7 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.owner.return_value = "aplay"
         await app._handle_play("channel-1")
         self.drop.assert_awaited()
-        self.spotify.stop.assert_awaited()
+        self.spotify.deactivate.assert_awaited()
         self.wait_free.assert_awaited()
         self.player.play.assert_awaited_once()
 
@@ -240,7 +240,7 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.owner.return_value = None
         await app._handle_play("channel-1")
         self.drop.assert_not_awaited()
-        self.spotify.stop.assert_not_awaited()
+        self.spotify.deactivate.assert_not_awaited()
         self.wait_free.assert_not_awaited()
         self.assertEqual(self.player.play.await_count, 2)
 
@@ -322,16 +322,16 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.receiver_state.source, "spotify")
 
     async def test_airplay_begin_stops_lingering_spotify_session(self):
-        self.spotify.has_session.return_value = True
+        self.spotify.active = True
         app.receiver_state.tracks["spotify"].title = "Old song"
         await app.receiver_begin("airplay")
-        self.spotify.stop.assert_awaited()
+        self.spotify.deactivate.assert_awaited()
         self.assertEqual(app.receiver_state.tracks["spotify"].title, "")
 
     async def test_spotify_begin_does_not_stop_spotify(self):
-        self.spotify.has_session.return_value = True
+        self.spotify.active = True
         await app.receiver_begin("spotify")
-        self.spotify.stop.assert_not_awaited()
+        self.spotify.deactivate.assert_not_awaited()
         self.drop.assert_not_awaited()
 
     async def test_spotify_begin_drops_airplay(self):
@@ -340,7 +340,7 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.drop.assert_awaited()
         self.assertEqual(app.receiver_state.source, "spotify")
         self.assertEqual(
-            self.wait_free.await_args.kwargs.get("allow"), frozenset({"go-librespot"})
+            self.wait_free.await_args.kwargs.get("allow"), frozenset({"pipewire"})
         )
 
     async def test_spotify_begin_clears_dropped_airplay_buffer(self):
@@ -386,9 +386,9 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.receiver_state.generation, gen)
 
     async def test_nts_play_stops_spotify_session(self):
-        self.spotify.has_session.return_value = True
+        self.spotify.active = True
         order = []
-        self.spotify.stop.side_effect = lambda: order.append("spotify-stop") or True
+        self.spotify.deactivate.side_effect = lambda: order.append("spotify-stop") or True
         self.player.play.side_effect = lambda url: order.append("play")
         await app._handle_play("channel-1")
         self.assertEqual(order, ["spotify-stop", "play"])
@@ -443,11 +443,11 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
                 await gate.wait()
 
         self.player.stop.side_effect = stop
-        self.spotify.has_session.return_value = True
+        self.spotify.active = True
         airplay = asyncio.create_task(app.receiver_begin("airplay"))
         await asyncio.sleep(0.01)
         await app.receiver_begin("spotify")
         gate.set()
         await airplay
-        self.spotify.stop.assert_not_awaited()
+        self.spotify.deactivate.assert_not_awaited()
         self.assertEqual(app.receiver_state.source, "spotify")

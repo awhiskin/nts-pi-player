@@ -197,7 +197,20 @@ class TrackInfo:
     art_type: str = ""
     art_version: int = 0
     uri: str = ""  # Spotify only
-    context_uri: str = ""  # Spotify only
+
+
+def _dict(v) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+def _list(v) -> list:
+    return v if isinstance(v, list) else []
+
+
+def _name(entity) -> str:
+    """identity.name of a Soloist entity (an item, artist or album)."""
+    deco = _dict(_dict(entity).get("decorations"))
+    return str(_dict(deco.get("identity")).get("name") or "")
 
 
 class ReceiverState:
@@ -247,14 +260,26 @@ class ReceiverState:
             t.art = None
             t.art_type = ""
 
-    def set_spotify_metadata(self, data: dict) -> None:
+    def set_spotify_item(self, item: dict) -> Optional[str]:
+        """Fill the Spotify buffer from a Soloist `item` (every field
+        replaced). Returns its cover URL, the ~300 px "default" size if
+        there is one, else None."""
+        deco = _dict(item.get("decorations"))
         t = self.tracks["spotify"]
-        t.title = data.get("name", "")
-        t.artist = ", ".join(data.get("artist_names") or [])
-        t.album = data.get("album_name", "")
-        t.uri = data.get("uri", "")
-        # No context_uri here: go-librespot's metadata event doesn't carry
-        # it; the app takes it from will_play/playing and /status.
+        t.title = _name(item)
+        t.artist = ", ".join(
+            n for n in (_name(_dict(c).get("entity")) for c in _list(deco.get("creators"))) if n
+        )
+        t.album = _name(_dict(deco.get("parent")).get("entity"))
+        t.uri = str(item.get("uri") or "")
+        covers = [
+            c for c in _list(_dict(deco.get("visual_identity")).get("cover"))
+            if isinstance(c, dict) and c.get("url")
+        ]
+        for c in covers:
+            if c.get("size") == "default":
+                return str(c["url"])
+        return str(covers[0]["url"]) if covers else None
 
     def handle_item(self, type_: str, code: str, data: bytes) -> Optional[str]:
         """Apply one AirPlay metadata item. Returns "resume", "pause",

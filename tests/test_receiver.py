@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from backend import receiver
+from tests.soloist_items import spotify_item
 
 
 def item(t: str, c: str, payload: bytes = b"") -> bytes:
@@ -84,9 +85,9 @@ class DacStatusTests(unittest.IsolatedAsyncioTestCase):
 
     def test_owner_name_falls_back_to_comm(self):
         self.status.write_text("state: RUNNING\nowner_pid   : 200\n")
-        self._proc_entry(200, comm="go-librespot\n")
+        self._proc_entry(200, comm="pipewire\n")
         self.assertEqual(
-            receiver.dac_owner_name("Pro", proc_root=self.root, proc=self.proc), "go-librespot")
+            receiver.dac_owner_name("Pro", proc_root=self.root, proc=self.proc), "pipewire")
 
     def test_owner_name_none_when_free_or_unknown(self):
         self.status.write_text("closed\n")
@@ -276,18 +277,32 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertIsNone(s.tracks["spotify"].art)
         self.assertEqual(s.tracks["spotify"].art_type, "")
 
-    def test_set_spotify_metadata(self):
-        # go-librespot's metadata event carries no context_uri (it comes
-        # with will_play/playing), so metadata must leave it alone.
+    def test_set_spotify_item(self):
         s = receiver.ReceiverState()
-        s.tracks["spotify"].context_uri = "spotify:album:2"
-        s.set_spotify_metadata({
-            "name": "T", "artist_names": ["A", "B"], "album_name": "L",
-            "uri": "spotify:track:1",
-        })
+        url = s.set_spotify_item(spotify_item())
         t = s.tracks["spotify"]
-        self.assertEqual((t.title, t.artist, t.album), ("T", "A, B", "L"))
-        self.assertEqual((t.uri, t.context_uri), ("spotify:track:1", "spotify:album:2"))
+        self.assertEqual((t.title, t.artist, t.album), ("Be With Me", "A, B", "Album"))
+        self.assertEqual(t.uri, "spotify:track:1")
+        self.assertEqual(url, "https://img/default")
+
+    def test_set_spotify_item_replaces_every_field(self):
+        s = receiver.ReceiverState()
+        s.set_spotify_item(spotify_item())
+        url = s.set_spotify_item({"uri": "spotify:track:2"})
+        t = s.tracks["spotify"]
+        self.assertEqual((t.title, t.artist, t.album, t.uri), ("", "", "", "spotify:track:2"))
+        self.assertIsNone(url)
+
+    def test_set_spotify_item_cover_falls_back_to_another_size(self):
+        s = receiver.ReceiverState()
+        item = spotify_item(cover=[{"url": "https://img/large", "size": "large"}])
+        self.assertEqual(s.set_spotify_item(item), "https://img/large")
+
+    def test_set_spotify_item_tolerates_odd_shapes(self):
+        s = receiver.ReceiverState()
+        url = s.set_spotify_item({"decorations": {"creators": None, "visual_identity": {"cover": "x"}}})
+        self.assertIsNone(url)
+        self.assertEqual(s.tracks["spotify"].artist, "")
 
     def test_airplay_items_go_to_airplay_buffer_only(self):
         s = receiver.ReceiverState()
@@ -379,9 +394,10 @@ class MetadataReaderTests(unittest.IsolatedAsyncioTestCase):
 
         r = receiver.MetadataReader(self.path, boom, retry=0.05)
         r.start()
-        fd = await self._open_writer()
-        os.write(fd, item("ssnc", "paus") + item("ssnc", "prsm"))
-        await self._wait_for(2)
+        with self.assertLogs(receiver.log, "ERROR"):
+            fd = await self._open_writer()
+            os.write(fd, item("ssnc", "paus") + item("ssnc", "prsm"))
+            await self._wait_for(2)
         os.close(fd)
         await r.stop()
         self.assertEqual(self.got, ["paus", "prsm"])

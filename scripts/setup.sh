@@ -31,6 +31,18 @@ fi
 
 [ -f "${REPO_DIR}/backend/app.py" ] || die "Can't find backend/app.py. Run from a clone of nts-pi-player."
 
+# Receiver settings, checked before anything is installed. Both receivers
+# use the name; the backend's unit (step 3) carries the Spotify volume.
+SPEAKER_NAME="${NTS_SPEAKER_NAME:-Pi Speakers}"
+case "${SPEAKER_NAME}" in
+  ""|*'"'*|*\\*) die "NTS_SPEAKER_NAME must be non-empty and can't contain \" or \\." ;;
+esac
+SPOTIFY_VOLUME="${NTS_SPOTIFY_VOLUME:-25}"
+if ! [[ "${SPOTIFY_VOLUME}" =~ ^[0-9]+$ ]] || [ "${SPOTIFY_VOLUME}" -gt 100 ]; then
+  die "NTS_SPOTIFY_VOLUME must be a whole number from 0 to 100 (got '${SPOTIFY_VOLUME}')."
+fi
+SPOTIFY_VOLUME="$((10#${SPOTIFY_VOLUME}))"
+
 step "Caching sudo credentials (you may be prompted once)"
 sudo -v
 
@@ -75,6 +87,8 @@ Type=simple
 User=${USER_NAME}
 WorkingDirectory=${REPO_DIR}
 Environment=PATH=${REPO_DIR}/.venv/bin:/usr/local/bin:/usr/bin:/bin
+# Spotify volume set at the start of each session (NTS_SPOTIFY_VOLUME).
+Environment=NTS_SPOTIFY_VOLUME=${SPOTIFY_VOLUME}
 # Recent Listens layout: none (default, one flat list) or genre.
 # Environment=NTS_RECENT_GROUPING=genre
 ExecStart=${REPO_DIR}/.venv/bin/uvicorn backend.app:app --host 0.0.0.0 --port 8000
@@ -284,19 +298,8 @@ NQPTP_TAG="1.2.9"
 AIRPLAY_PIPE_DIR="/run/nts-pi-player"
 AIRPLAY_PIPE="${AIRPLAY_PIPE_DIR}/airplay-metadata"
 
-SPEAKER_NAME="${NTS_SPEAKER_NAME:-Pi Speakers}"
 AIRPLAY_NAME="${NTS_AIRPLAY_NAME:-${SPEAKER_NAME}}"
 AIRPLAY_VOLUME="${NTS_AIRPLAY_VOLUME:--10}"
-
-# Checked up front: both receivers use it.
-case "${SPEAKER_NAME}" in
-  ""|*'"'*|*\\*) die "NTS_SPEAKER_NAME must be non-empty and can't contain \" or \\." ;;
-esac
-SPOTIFY_VOLUME="${NTS_SPOTIFY_VOLUME:-25}"
-if ! [[ "${SPOTIFY_VOLUME}" =~ ^[0-9]+$ ]] || [ "${SPOTIFY_VOLUME}" -gt 100 ]; then
-  die "NTS_SPOTIFY_VOLUME must be a whole number from 0 to 100 (got '${SPOTIFY_VOLUME}')."
-fi
-SPOTIFY_VOLUME="$((10#${SPOTIFY_VOLUME}))"
 
 if [ "${NTS_AIRPLAY:-1}" = "0" ]; then
   step "Skipping AirPlay receiver (NTS_AIRPLAY=0)"
@@ -425,77 +428,134 @@ EOF
   fi
 fi
 
-# --- 11. Spotify Connect receiver (go-librespot) -----------------------------
-# The Pi also shows up in Spotify's device list (Premium needed). go-librespot
-# plays straight to the same DAC and reports its state to the backend over a
-# local WebSocket, which stops NTS first and hands back afterwards. Installed
-# from the pinned release binary (arm64 only). Skip with NTS_SPOTIFY=0; the
-# name is NTS_SPEAKER_NAME ("%H" = the hostname). NTS_SPOTIFY_VOLUME is the
-# volume it starts at after a restart or reboot, 0-100 (default 25).
-# See docs/superpowers/specs/2026-12-06-spotify-receiver-design.md.
+# --- 11. Spotify Connect receiver (Spotify Soloist) --------------------------
+# The Pi also shows up in Spotify's device list, for Free and Premium
+# accounts. Soloist is Spotify's official receiver; it only plays through
+# PipeWire, so a private PipeWire + WirePlumber pair (system services, not
+# the desktop's per-user ones) drives the same DAC and opens it only while
+# Spotify plays. The backend follows Soloist over a local WebSocket: it
+# stops NTS first and hands back afterwards. Soloist needs an API key once
+# (NTS_SOLOIST_API_KEY, else a hidden prompt). Builds expire 90 days after
+# they're made, so nts-soloist-update fetches the latest one weekly.
+# arm64 only. Skip with NTS_SPOTIFY=0; the name is NTS_SPEAKER_NAME ("%H" =
+# the hostname). NTS_SPOTIFY_VOLUME is the volume each session starts at,
+# 0-100 (default 25).
+# See docs/superpowers/specs/2026-12-06-spotify-soloist-design.md.
 
-GO_LIBRESPOT_VERSION="v0.10.7"
-GO_LIBRESPOT_SHA256="1959a87033c5d8ff012e6f8acd1ca1994234104455d9796b688c8d2193e7f28b"
-GO_LIBRESPOT_URL="https://github.com/devgianlu/go-librespot/releases/download/${GO_LIBRESPOT_VERSION}/go-librespot_linux_arm64.tar.gz"
-GO_LIBRESPOT_BIN="/usr/local/bin/go-librespot"
-GO_LIBRESPOT_MARKER="/usr/local/share/nts-pi-player/go-librespot.version"
-GO_LIBRESPOT_DIR="/var/lib/nts-pi-player/go-librespot"
+# The receiver this replaces. Removed even with NTS_SPOTIFY=0.
+if [ -f /etc/systemd/system/go-librespot.service ]; then
+  step "Removing the old Spotify receiver (go-librespot)"
+  sudo systemctl disable --now go-librespot >/dev/null 2>&1 || true
+  sudo rm -f /etc/systemd/system/go-librespot.service \
+    /usr/local/bin/go-librespot /usr/local/share/nts-pi-player/go-librespot.version
+  sudo rm -rf /var/lib/nts-pi-player/go-librespot
+  sudo systemctl daemon-reload
+  ok "go-librespot removed"
+fi
+
+SOLOIST_BIN="/usr/local/bin/soloist"
+SOLOIST_UPDATE="/usr/local/bin/nts-soloist-update"
+SOLOIST_DIR="/var/lib/nts-pi-player/soloist"
+SOLOIST_DATA="${SOLOIST_DIR}/data"
+SOLOIST_CONFIG="${SOLOIST_DIR}/config"
+SOLOIST_STATE="${SOLOIST_DIR}/state"
+SOLOIST_CACHE="/var/cache/nts-pi-player/soloist"
+SOLOIST_RUN="/run/nts-soloist"
+SOLOIST_KEY_MARKER="${SOLOIST_DATA}/.nts-key-set"
 
 if [ "${NTS_SPOTIFY:-1}" = "0" ]; then
   step "Skipping Spotify receiver (NTS_SPOTIFY=0)"
 elif [ "$(uname -m)" != "aarch64" ]; then
-  c_red "    ! Skipping Spotify receiver: go-librespot is installed for 64-bit ARM only (this is $(uname -m))."
+  c_red "    ! Skipping Spotify receiver: Soloist is installed for 64-bit ARM only (this is $(uname -m))."
 else
-  step "Installing Spotify receiver (go-librespot ${GO_LIBRESPOT_VERSION})"
-  sudo apt install -y libasound2t64 avahi-daemon
+  step "Installing Spotify receiver (Spotify Soloist)"
+  sudo apt install -y --no-install-recommends pipewire pipewire-bin wireplumber curl
   ok "dependencies installed"
 
-  if [ -x "${GO_LIBRESPOT_BIN}" ] && [ "$(cat "${GO_LIBRESPOT_MARKER}" 2>/dev/null || true)" = "${GO_LIBRESPOT_VERSION}" ]; then
-    ok "go-librespot ${GO_LIBRESPOT_VERSION} already installed"
+  # The packages enable per-user PipeWire for every login, including the
+  # kiosk's autologin. Nothing here uses it, and its WirePlumber would
+  # manage the sound cards, so keep it off.
+  sudo systemctl --global mask pipewire.socket pipewire.service wireplumber.service >/dev/null
+  ok "per-user PipeWire masked"
+
+  sudo install -m 755 "${REPO_DIR}/scripts/nts-soloist-update" "${SOLOIST_UPDATE}"
+  if sudo "${SOLOIST_UPDATE}"; then
+    ok "Soloist installed at ${SOLOIST_BIN}"
+  elif [ -x "${SOLOIST_BIN}" ]; then
+    c_red "    ! Couldn't check for a newer Soloist; keeping the installed one."
   else
-    GL_TMP="$(mktemp -d)"
-    curl -fsSL -o "${GL_TMP}/go-librespot.tar.gz" "${GO_LIBRESPOT_URL}"
-    GL_SUM="$(sha256sum "${GL_TMP}/go-librespot.tar.gz" | cut -d' ' -f1)"
-    if [ "${GL_SUM}" != "${GO_LIBRESPOT_SHA256}" ]; then
-      rm -rf "${GL_TMP}"
-      die "go-librespot download doesn't match the pinned SHA-256 (got ${GL_SUM})."
-    fi
-    tar -xzf "${GL_TMP}/go-librespot.tar.gz" -C "${GL_TMP}" go-librespot
-    sudo install -m 755 "${GL_TMP}/go-librespot" "${GO_LIBRESPOT_BIN}"
-    rm -rf "${GL_TMP}"
-    sudo install -d "$(dirname "${GO_LIBRESPOT_MARKER}")"
-    echo "${GO_LIBRESPOT_VERSION}" | sudo tee "${GO_LIBRESPOT_MARKER}" >/dev/null
-    ok "go-librespot ${GO_LIBRESPOT_VERSION} installed"
+    die "Couldn't download Soloist from Spotify."
   fi
 
-  # %H isn't expanded by go-librespot; do it here.
-  SPOTIFY_NAME="${SPEAKER_NAME//%H/$(hostname | sed 's/./\U&/')}"
+  # The data dir holds the API key and login: owner only.
+  sudo install -d -m 700 -o "${USER_NAME}" -g "${USER_NAME}" "${SOLOIST_DATA}"
+  for d in "${SOLOIST_STATE}" \
+           "${SOLOIST_CONFIG}/pipewire/pipewire.conf.d" \
+           "${SOLOIST_CONFIG}/wireplumber/wireplumber.conf.d" \
+           "${SOLOIST_CACHE}"; do
+    sudo install -d -o "${USER_NAME}" -g "${USER_NAME}" "${d}"
+  done
+
+  # API key: stored once by soloist itself in its data dir. Only ever passed
+  # on stdin, never echoed, logged or put on a command line. A key in
+  # NTS_SOLOIST_API_KEY replaces the stored one.
+  SOLOIST_KEY="${NTS_SOLOIST_API_KEY:-}"
+  unset NTS_SOLOIST_API_KEY
+  if [ -z "${SOLOIST_KEY}" ] && [ -f "${SOLOIST_KEY_MARKER}" ]; then
+    ok "Soloist API key already stored"
+  else
+    if [ -z "${SOLOIST_KEY}" ]; then
+      echo "    Soloist needs an API key once. Create one (with a Premium account) at"
+      echo "    https://developer.spotify.com/dashboard/soloist"
+      while [ -z "${SOLOIST_KEY}" ]; do
+        read -rs -p "    Paste the API key (hidden; Ctrl-C to stop): " SOLOIST_KEY \
+          || die "No API key given (set NTS_SOLOIST_API_KEY, or skip Spotify with NTS_SPOTIFY=0)."
+        echo
+      done
+    fi
+    if printf '%s\n' "${SOLOIST_KEY}" \
+        | sudo -u "${USER_NAME}" "${SOLOIST_BIN}" setup-api-key --data-dir "${SOLOIST_DATA}" >/dev/null; then
+      unset SOLOIST_KEY
+      sudo -u "${USER_NAME}" touch "${SOLOIST_KEY_MARKER}"
+      ok "Soloist API key stored"
+    else
+      unset SOLOIST_KEY
+      die "soloist setup-api-key failed. Check the key and re-run (or skip Spotify with NTS_SPOTIFY=0)."
+    fi
+  fi
+
   if [ "${OUTPUT_DEVICE}" = "default" ]; then
     c_red "    ! No DAC or onboard jack found; Spotify will use ALSA's default device."
   fi
+  sed -e "s|@AUDIO_DEVICE@|${OUTPUT_DEVICE}|g" \
+      "${REPO_DIR}/scripts/soloist-pipewire.conf.in" \
+    | sudo -u "${USER_NAME}" tee "${SOLOIST_CONFIG}/pipewire/pipewire.conf.d/nts.conf" >/dev/null
+  sudo -u "${USER_NAME}" cp "${REPO_DIR}/scripts/soloist-wireplumber.conf" \
+    "${SOLOIST_CONFIG}/wireplumber/wireplumber.conf.d/nts.conf"
+  ok "PipeWire config written (output ${OUTPUT_DEVICE})"
 
-  # State (the zeroconf device ID, remembered volume) lives here.
-  sudo install -d -o "${USER_NAME}" -g "${USER_NAME}" "${GO_LIBRESPOT_DIR}"
-  # Escape for the sed replacement (\, & and the | delimiter).
-  SPOTIFY_NAME_SED="$(printf '%s' "${SPOTIFY_NAME}" | sed -e 's/[\\&|]/\\&/g')"
-  sed -e "s|@DEVICE_NAME@|${SPOTIFY_NAME_SED}|g" \
-      -e "s|@AUDIO_DEVICE@|${OUTPUT_DEVICE}|g" \
-      -e "s|@SPOTIFY_VOLUME@|${SPOTIFY_VOLUME}|g" \
-      "${REPO_DIR}/scripts/go-librespot.yml.in" \
-    | sudo -u "${USER_NAME}" tee "${GO_LIBRESPOT_DIR}/config.yml" >/dev/null
-  ok "${GO_LIBRESPOT_DIR}/config.yml written (output ${OUTPUT_DEVICE}, starting volume ${SPOTIFY_VOLUME}%)"
+  # %H isn't expanded by Soloist; do it here. In the unit, % and $ would be
+  # systemd specifiers / variables, so double them.
+  SPOTIFY_NAME="${SPEAKER_NAME//%H/$(hostname | sed 's/./\U&/')}"
+  SPOTIFY_NAME_UNIT="${SPOTIFY_NAME//%/%%}"
+  SPOTIFY_NAME_UNIT="${SPOTIFY_NAME_UNIT//\$/\$\$}"
 
-  sudo tee /etc/systemd/system/go-librespot.service >/dev/null <<EOF
+  # All three share one runtime dir (PipeWire's socket) and config root.
+  SOLOIST_ENV="Environment=XDG_RUNTIME_DIR=${SOLOIST_RUN} XDG_CONFIG_HOME=${SOLOIST_CONFIG} XDG_STATE_HOME=${SOLOIST_STATE}"
+
+  sudo tee /etc/systemd/system/nts-pipewire.service >/dev/null <<EOF
 [Unit]
-Description=go-librespot Spotify Connect receiver
-After=network-online.target sound.target avahi-daemon.service
-Wants=network-online.target avahi-daemon.service
+Description=PipeWire for the Spotify receiver (nts-pi-player)
+After=sound.target
 
 [Service]
 Type=simple
 User=${USER_NAME}
 SupplementaryGroups=audio
-ExecStart=${GO_LIBRESPOT_BIN} --config_dir ${GO_LIBRESPOT_DIR}
+RuntimeDirectory=nts-soloist
+RuntimeDirectoryPreserve=yes
+${SOLOIST_ENV}
+ExecStart=/usr/bin/pipewire
 Restart=on-failure
 RestartSec=5
 
@@ -503,13 +563,80 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
+  sudo tee /etc/systemd/system/nts-wireplumber.service >/dev/null <<EOF
+[Unit]
+Description=WirePlumber for the Spotify receiver (nts-pi-player)
+After=nts-pipewire.service
+Requires=nts-pipewire.service
+
+[Service]
+Type=simple
+User=${USER_NAME}
+SupplementaryGroups=audio
+${SOLOIST_ENV}
+ExecStart=/usr/bin/wireplumber
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  sudo tee /etc/systemd/system/nts-soloist.service >/dev/null <<EOF
+[Unit]
+Description=Spotify Soloist Connect receiver (nts-pi-player)
+After=nts-wireplumber.service network-online.target
+Requires=nts-wireplumber.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${USER_NAME}
+SupplementaryGroups=audio
+${SOLOIST_ENV}
+ExecStart=${SOLOIST_BIN} -n "${SPOTIFY_NAME_UNIT}" -D ${SOLOIST_DATA} -C ${SOLOIST_CACHE} -z 200 -i ${SPOTIFY_VOLUME} -d nts_dac -w 127.0.0.1:3678
+Restart=on-failure
+RestartSec=5
+# An expired build exits 10; restarting won't help (the update timer will).
+RestartPreventExitStatus=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  sudo tee /etc/systemd/system/nts-soloist-update.service >/dev/null <<EOF
+[Unit]
+Description=Update Spotify Soloist (nts-pi-player)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${SOLOIST_UPDATE}
+EOF
+
+  sudo tee /etc/systemd/system/nts-soloist-update.timer >/dev/null <<EOF
+[Unit]
+Description=Weekly Spotify Soloist update (nts-pi-player)
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
   sudo systemctl daemon-reload
-  sudo systemctl enable go-librespot >/dev/null
-  sudo systemctl restart go-librespot
-  # The backend connects to go-librespot's event socket; restart it so it
-  # picks up a fresh one.
+  sudo systemctl enable nts-pipewire nts-wireplumber nts-soloist >/dev/null
+  sudo systemctl enable --now nts-soloist-update.timer >/dev/null
+  # systemd starts them in order: PipeWire, WirePlumber, Soloist.
+  sudo systemctl restart nts-pipewire nts-wireplumber nts-soloist
+  # The backend connects to Soloist's WebSocket and reads the volume from
+  # its unit; restart it so it picks up both.
   sudo systemctl restart nts-pi-player
-  ok "Spotify receiver running as \"${SPOTIFY_NAME}\""
+  ok "Spotify receiver running as \"${SPOTIFY_NAME}\" (starting volume ${SPOTIFY_VOLUME}%, updates weekly)"
 fi
 
 # --- 12. smoke test: play Channel 1, prompt for confirmation -----------------

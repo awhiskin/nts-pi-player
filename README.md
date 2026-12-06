@@ -261,27 +261,29 @@ Notes:
 
 ## Spotify
 
-The Pi is also a Spotify Connect speaker, called "Pi Speakers" by default. Anyone on the same Wi-Fi with Spotify Premium sees it in the device list ("Connect to a device") and can play to it.
+The Pi is also a Spotify Connect speaker, called "Pi Speakers" by default. It runs Spotify Soloist, Spotify's official receiver. Anyone on the same Wi-Fi, with a Free or Premium account, sees it in the device list ("Connect to a device") and can play to it.
 
 - **Spotify takes over,** the same way AirPlay does. Picking the Pi in Spotify stops NTS, the screen shows the track and cover art, and the knob only wakes the screen. About 10 seconds after Spotify stops or pauses, the screen returns to Now Playing with nothing loaded. Starting AirPlay while Spotify plays (or the reverse) switches over to the new one.
-- **Volume is set from the phone,** applied under the DAC maximum level above (100% in Spotify is that maximum). After a reboot or restart it starts at 25%, or `NTS_SPOTIFY_VOLUME` (0–100).
-- **Android can't log in yet.** The Spotify app on Android currently fails to connect to the Pi ([go-librespot issue #458](https://github.com/devgianlu/go-librespot/issues/458)). iPhone, iPad and desktop apps work.
+- **Volume is set from the phone,** applied under the DAC maximum level above (100% in Spotify is that maximum). Each time someone starts playing to the Pi it starts at 25%, or `NTS_SPOTIFY_VOLUME` (0–100).
 
-`scripts/setup.sh` downloads the pinned [go-librespot](https://github.com/devgianlu/go-librespot) release binary (64-bit Raspberry Pi OS only), checks its SHA-256, and installs it to `/usr/local/bin`. It writes `/var/lib/nts-pi-player/go-librespot/config.yml` from `scripts/go-librespot.yml.in` (re-running setup overwrites local edits) and runs go-librespot as the `go-librespot` systemd service. The name is `NTS_SPEAKER_NAME` (see AirPlay above). To skip Spotify entirely:
+Soloist needs an API key, once. Create one with a Spotify Premium account at [developer.spotify.com/dashboard/soloist](https://developer.spotify.com/dashboard/soloist). `scripts/setup.sh` asks for it (the input is hidden) the first time, or takes it from `NTS_SOLOIST_API_KEY`. Soloist stores it in its data directory; later runs keep it unless `NTS_SOLOIST_API_KEY` gives a new one. The prompt is the safer way: a key typed on the command line ends up in your shell history.
+
+`scripts/setup.sh` (64-bit Raspberry Pi OS only) downloads Soloist from Spotify and installs it to `/usr/local/bin`. Soloist builds stop working 90 days after they're made, so it updates itself: the `nts-soloist-update.timer` runs `/usr/local/bin/nts-soloist-update` weekly, which installs a new build when Spotify publishes one and restarts Soloist. Soloist only plays through PipeWire, so setup also runs a private PipeWire (`nts-pipewire`) and WirePlumber (`nts-wireplumber`) that drive the same DAC and open it only while Spotify plays. Their config is written from `scripts/soloist-pipewire.conf.in` and `scripts/soloist-wireplumber.conf` (re-running setup overwrites local edits). Soloist runs as the `nts-soloist` systemd service. The name is `NTS_SPEAKER_NAME` (see AirPlay above).
 
 ```sh
-NTS_SPOTIFY=0 ./scripts/setup.sh
+NTS_SPOTIFY=0 ./scripts/setup.sh           # skip Spotify entirely
 NTS_SPOTIFY_VOLUME=40 ./scripts/setup.sh   # start Spotify at 40% instead of 25%
 ```
 
 Checking on it:
 
 ```sh
-systemctl status go-librespot
-journalctl -u go-librespot -n 50
+systemctl status nts-soloist nts-wireplumber nts-pipewire
+journalctl -u nts-soloist -n 50
+sudo nts-soloist-update   # check for a newer Soloist now
 ```
 
-To turn Spotify off after installing: `sudo systemctl disable --now go-librespot`.
+To turn Spotify off after installing: `sudo systemctl disable --now nts-soloist nts-wireplumber nts-pipewire nts-soloist-update.timer`.
 
 ---
 

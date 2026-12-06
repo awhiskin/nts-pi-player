@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Install or update Spotify Soloist (Spotify's official Connect receiver)
+# from Spotify's latest arm64 build. Builds stop working 90 days after
+# they're made, so this runs weekly from nts-soloist-update.timer, and from
+# scripts/setup.sh. Run as root. Installed to /usr/local/bin by setup.sh.
+
+set -euo pipefail
+
+URL="https://soloist-builds.spotifycdn.com/soloist_release_arm64.tar.gz"
+BIN="/usr/local/bin/soloist"
+
+[ "$(id -u)" -eq 0 ] || { echo "nts-soloist-update: run as root" >&2; exit 1; }
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "${TMP}"' EXIT
+
+curl -fsSL --retry 3 -o "${TMP}/soloist.tar.gz" "${URL}"
+tar -xzf "${TMP}/soloist.tar.gz" -C "${TMP}" soloist
+
+# "soloist 2.0.0.5 build 1796407327 (20261204) ..." -> "2.0.0.5"
+NEW="$("${TMP}/soloist" --version 2>/dev/null | awk '{print $2}' || true)"
+[ -n "${NEW}" ] || { echo "nts-soloist-update: the downloaded soloist doesn't run" >&2; exit 1; }
+
+OLD=""
+if [ -x "${BIN}" ]; then
+  OLD="$("${BIN}" --version 2>/dev/null | awk '{print $2}' || true)"
+fi
+
+if [ "${NEW}" = "${OLD}" ]; then
+  echo "soloist ${OLD} is up to date"
+  exit 0
+fi
+
+install -m 755 "${TMP}/soloist" "${BIN}"
+# Restart it if it's switched on, including after an expired build left it
+# failed. Not yet set up (first install) or turned off: leave it alone.
+if systemctl is-enabled --quiet nts-soloist 2>/dev/null; then
+  systemctl restart nts-soloist
+fi
+if [ -n "${OLD}" ]; then
+  echo "soloist updated from ${OLD} to ${NEW}"
+else
+  echo "soloist ${NEW} installed"
+fi
