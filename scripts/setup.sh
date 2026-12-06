@@ -231,8 +231,11 @@ else
   echo "    The app's 100% volume plays at this level. 0 dB is the DAC's full output;"
   echo "    lower it (e.g. -10) if that's too loud for your speaker or amp."
   while true; do
-    read -r -p "    Maximum level in dB, or Enter to leave it at full output (0 dB): " DAC_DB
-    DAC_DB="${DAC_DB:-0}"
+    # Enter keeps the level the DAC is at now, so a re-run never turns it up.
+    KEEP_DB="${CUR_DB%dB}"
+    [[ "${KEEP_DB}" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || KEEP_DB=0
+    read -r -p "    Maximum level in dB, or Enter to keep ${KEEP_DB} dB: " DAC_DB
+    DAC_DB="${DAC_DB:-${KEEP_DB}}"
     DAC_DB="${DAC_DB%[dD][bB]}"
     DAC_DB="${DAC_DB// /}"
     if [[ "${DAC_DB}" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] \
@@ -247,15 +250,33 @@ else
   ok "maximum level set to ${DAC_DB} dB and saved"
 fi
 
+# --- audio output for the receivers (AirPlay, Spotify) -----------------------
+# Same card rule as backend/player.py: the add-on DAC (found in step 9),
+# else the onboard jack, else ALSA's default.
+
+if [ -n "${DAC_CARD:-}" ]; then
+  OUTPUT_CARD="${DAC_CARD}"
+elif grep -qE '^ *[0-9]+ \[Headphones *\]' /proc/asound/cards 2>/dev/null; then
+  OUTPUT_CARD="Headphones"
+else
+  OUTPUT_CARD=""
+fi
+if [ -n "${OUTPUT_CARD}" ]; then
+  OUTPUT_DEVICE="plughw:CARD=${OUTPUT_CARD},DEV=0"
+else
+  OUTPUT_DEVICE="default"
+fi
+
 # --- 10. AirPlay receiver (shairport-sync) -----------------------------------
 # The Pi doubles as an AirPlay 2 speaker. shairport-sync plays straight to
 # the same DAC; its session hooks tell the backend to stop NTS first and
 # when AirPlay is over. Trixie's shairport-sync package is built without
 # AirPlay 2 and nqptp isn't packaged, so both are built from source at
 # pinned tags (a few minutes on a Pi; skipped when already installed).
-# Skip the whole step with NTS_AIRPLAY=0. NTS_AIRPLAY_NAME sets the name in
-# the AirPlay menu (default "Pi Speakers"; "%H" = the hostname) and
-# NTS_AIRPLAY_VOLUME the starting volume, -30 to 0 (default -10).
+# Skip the whole step with NTS_AIRPLAY=0. NTS_SPEAKER_NAME is the name both
+# receivers show (default "Pi Speakers"; "%H" = the hostname);
+# NTS_AIRPLAY_NAME overrides it for AirPlay. NTS_AIRPLAY_VOLUME is the
+# starting volume, -30 to 0 (default -10).
 # See docs/superpowers/specs/2026-12-06-airplay-receiver-design.md.
 
 SHAIRPORT_TAG="5.6.3"
@@ -263,8 +284,19 @@ NQPTP_TAG="1.2.9"
 AIRPLAY_PIPE_DIR="/run/nts-pi-player"
 AIRPLAY_PIPE="${AIRPLAY_PIPE_DIR}/airplay-metadata"
 
-AIRPLAY_NAME="${NTS_AIRPLAY_NAME:-Pi Speakers}"
+SPEAKER_NAME="${NTS_SPEAKER_NAME:-Pi Speakers}"
+AIRPLAY_NAME="${NTS_AIRPLAY_NAME:-${SPEAKER_NAME}}"
 AIRPLAY_VOLUME="${NTS_AIRPLAY_VOLUME:--10}"
+
+# Checked up front: both receivers use it.
+case "${SPEAKER_NAME}" in
+  ""|*'"'*|*\\*) die "NTS_SPEAKER_NAME must be non-empty and can't contain \" or \\." ;;
+esac
+SPOTIFY_VOLUME="${NTS_SPOTIFY_VOLUME:-25}"
+if ! [[ "${SPOTIFY_VOLUME}" =~ ^[0-9]+$ ]] || [ "${SPOTIFY_VOLUME}" -gt 100 ]; then
+  die "NTS_SPOTIFY_VOLUME must be a whole number from 0 to 100 (got '${SPOTIFY_VOLUME}')."
+fi
+SPOTIFY_VOLUME="$((10#${SPOTIFY_VOLUME}))"
 
 if [ "${NTS_AIRPLAY:-1}" = "0" ]; then
   step "Skipping AirPlay receiver (NTS_AIRPLAY=0)"
@@ -357,21 +389,10 @@ EOF
   sudo systemd-tmpfiles --create /etc/tmpfiles.d/nts-pi-player-airplay.conf
   ok "metadata pipe at ${AIRPLAY_PIPE}"
 
-  # Same card rule as backend/player.py: the add-on DAC (found in step 9),
-  # else the onboard jack, else ALSA's default.
-  if [ -n "${DAC_CARD:-}" ]; then
-    AIRPLAY_CARD="${DAC_CARD}"
-  elif grep -qE '^ *[0-9]+ \[Headphones *\]' /proc/asound/cards 2>/dev/null; then
-    AIRPLAY_CARD="Headphones"
-  else
-    AIRPLAY_CARD=""
-  fi
-  if [ -n "${AIRPLAY_CARD}" ]; then
-    AIRPLAY_DEVICE="plughw:CARD=${AIRPLAY_CARD},DEV=0"
-  else
-    AIRPLAY_DEVICE="default"
+  if [ "${OUTPUT_DEVICE}" = "default" ]; then
     c_red "    ! No DAC or onboard jack found; AirPlay will use ALSA's default device."
   fi
+  AIRPLAY_DEVICE="${OUTPUT_DEVICE}"
 
   # Escape the name for the sed replacement (\, & and the | delimiter).
   AIRPLAY_NAME_SED="$(printf '%s' "${AIRPLAY_NAME}" | sed -e 's/[\\&|]/\\&/g')"
@@ -404,7 +425,94 @@ EOF
   fi
 fi
 
-# --- 11. smoke test: play Channel 1, prompt for confirmation -----------------
+# --- 11. Spotify Connect receiver (go-librespot) -----------------------------
+# The Pi also shows up in Spotify's device list (Premium needed). go-librespot
+# plays straight to the same DAC and reports its state to the backend over a
+# local WebSocket, which stops NTS first and hands back afterwards. Installed
+# from the pinned release binary (arm64 only). Skip with NTS_SPOTIFY=0; the
+# name is NTS_SPEAKER_NAME ("%H" = the hostname). NTS_SPOTIFY_VOLUME is the
+# volume it starts at after a restart or reboot, 0-100 (default 25).
+# See docs/superpowers/specs/2026-12-06-spotify-receiver-design.md.
+
+GO_LIBRESPOT_VERSION="v0.10.7"
+GO_LIBRESPOT_SHA256="1959a87033c5d8ff012e6f8acd1ca1994234104455d9796b688c8d2193e7f28b"
+GO_LIBRESPOT_URL="https://github.com/devgianlu/go-librespot/releases/download/${GO_LIBRESPOT_VERSION}/go-librespot_linux_arm64.tar.gz"
+GO_LIBRESPOT_BIN="/usr/local/bin/go-librespot"
+GO_LIBRESPOT_MARKER="/usr/local/share/nts-pi-player/go-librespot.version"
+GO_LIBRESPOT_DIR="/var/lib/nts-pi-player/go-librespot"
+
+if [ "${NTS_SPOTIFY:-1}" = "0" ]; then
+  step "Skipping Spotify receiver (NTS_SPOTIFY=0)"
+elif [ "$(uname -m)" != "aarch64" ]; then
+  c_red "    ! Skipping Spotify receiver: go-librespot is installed for 64-bit ARM only (this is $(uname -m))."
+else
+  step "Installing Spotify receiver (go-librespot ${GO_LIBRESPOT_VERSION})"
+  sudo apt install -y libasound2t64 avahi-daemon
+  ok "dependencies installed"
+
+  if [ -x "${GO_LIBRESPOT_BIN}" ] && [ "$(cat "${GO_LIBRESPOT_MARKER}" 2>/dev/null || true)" = "${GO_LIBRESPOT_VERSION}" ]; then
+    ok "go-librespot ${GO_LIBRESPOT_VERSION} already installed"
+  else
+    GL_TMP="$(mktemp -d)"
+    curl -fsSL -o "${GL_TMP}/go-librespot.tar.gz" "${GO_LIBRESPOT_URL}"
+    GL_SUM="$(sha256sum "${GL_TMP}/go-librespot.tar.gz" | cut -d' ' -f1)"
+    if [ "${GL_SUM}" != "${GO_LIBRESPOT_SHA256}" ]; then
+      rm -rf "${GL_TMP}"
+      die "go-librespot download doesn't match the pinned SHA-256 (got ${GL_SUM})."
+    fi
+    tar -xzf "${GL_TMP}/go-librespot.tar.gz" -C "${GL_TMP}" go-librespot
+    sudo install -m 755 "${GL_TMP}/go-librespot" "${GO_LIBRESPOT_BIN}"
+    rm -rf "${GL_TMP}"
+    sudo install -d "$(dirname "${GO_LIBRESPOT_MARKER}")"
+    echo "${GO_LIBRESPOT_VERSION}" | sudo tee "${GO_LIBRESPOT_MARKER}" >/dev/null
+    ok "go-librespot ${GO_LIBRESPOT_VERSION} installed"
+  fi
+
+  # %H isn't expanded by go-librespot; do it here.
+  SPOTIFY_NAME="${SPEAKER_NAME//%H/$(hostname | sed 's/./\U&/')}"
+  if [ "${OUTPUT_DEVICE}" = "default" ]; then
+    c_red "    ! No DAC or onboard jack found; Spotify will use ALSA's default device."
+  fi
+
+  # State (the zeroconf device ID, remembered volume) lives here.
+  sudo install -d -o "${USER_NAME}" -g "${USER_NAME}" "${GO_LIBRESPOT_DIR}"
+  # Escape for the sed replacement (\, & and the | delimiter).
+  SPOTIFY_NAME_SED="$(printf '%s' "${SPOTIFY_NAME}" | sed -e 's/[\\&|]/\\&/g')"
+  sed -e "s|@DEVICE_NAME@|${SPOTIFY_NAME_SED}|g" \
+      -e "s|@AUDIO_DEVICE@|${OUTPUT_DEVICE}|g" \
+      -e "s|@SPOTIFY_VOLUME@|${SPOTIFY_VOLUME}|g" \
+      "${REPO_DIR}/scripts/go-librespot.yml.in" \
+    | sudo -u "${USER_NAME}" tee "${GO_LIBRESPOT_DIR}/config.yml" >/dev/null
+  ok "${GO_LIBRESPOT_DIR}/config.yml written (output ${OUTPUT_DEVICE}, starting volume ${SPOTIFY_VOLUME}%)"
+
+  sudo tee /etc/systemd/system/go-librespot.service >/dev/null <<EOF
+[Unit]
+Description=go-librespot Spotify Connect receiver
+After=network-online.target sound.target avahi-daemon.service
+Wants=network-online.target avahi-daemon.service
+
+[Service]
+Type=simple
+User=${USER_NAME}
+SupplementaryGroups=audio
+ExecStart=${GO_LIBRESPOT_BIN} --config_dir ${GO_LIBRESPOT_DIR}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable go-librespot >/dev/null
+  sudo systemctl restart go-librespot
+  # The backend connects to go-librespot's event socket; restart it so it
+  # picks up a fresh one.
+  sudo systemctl restart nts-pi-player
+  ok "Spotify receiver running as \"${SPOTIFY_NAME}\""
+fi
+
+# --- 12. smoke test: play Channel 1, prompt for confirmation -----------------
 
 step "Smoke test: playing NTS Channel 1 for ~6 seconds"
 
@@ -447,7 +555,7 @@ case "${ANSWER:-N}" in
     ;;
 esac
 
-# --- 12. final reboot --------------------------------------------------------
+# --- 13. final reboot --------------------------------------------------------
 
 step "All steps complete. Rebooting in 5 seconds (Ctrl-C to abort)"
 sleep 5

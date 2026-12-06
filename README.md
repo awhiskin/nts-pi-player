@@ -231,9 +231,10 @@ The Pi is also an AirPlay 2 speaker, called "Pi Speakers" by default. Pick it fr
 NTS_AIRPLAY=0 ./scripts/setup.sh
 ```
 
-Two settings, read each time setup runs:
+Settings, read each time setup runs:
 
-- `NTS_AIRPLAY_NAME`: the name in the AirPlay menu. Default `Pi Speakers`; `%H` uses the Pi's hostname.
+- `NTS_SPEAKER_NAME`: the name both AirPlay and Spotify show. Default `Pi Speakers`; `%H` uses the Pi's hostname.
+- `NTS_AIRPLAY_NAME`: the AirPlay name only, if you want it different. Defaults to `NTS_SPEAKER_NAME`.
 - `NTS_AIRPLAY_VOLUME`: the AirPlay volume a phone starts at after the Pi reboots or shairport-sync restarts, from `-30` (quietest) to `0` (loudest). Default `-10`. It always plays under the DAC maximum level above.
 
 ```sh
@@ -255,6 +256,33 @@ Notes:
 - shairport-sync's output device is set from the same card rule as the backend (add-on DAC, else the onboard jack). If you override `NTS_AUDIO_DEVICE`, edit `output_device` in `/etc/shairport-sync.conf` to match, then `sudo systemctl restart shairport-sync`.
 - nqptp needs UDP ports 319 and 320. Raspberry Pi OS Lite has no firewall by default; if you add one, open them.
 - To turn AirPlay off after installing: `sudo systemctl disable --now shairport-sync nqptp`.
+
+---
+
+## Spotify
+
+The Pi is also a Spotify Connect speaker, called "Pi Speakers" by default. Anyone on the same Wi-Fi with Spotify Premium sees it in the device list ("Connect to a device") and can play to it.
+
+- **Spotify takes over,** the same way AirPlay does. Picking the Pi in Spotify stops NTS, the screen shows the track and cover art, and the knob only wakes the screen. About 10 seconds after Spotify stops or pauses, the screen returns to Now Playing with nothing loaded. Starting AirPlay while Spotify plays (or the reverse) switches over to the new one.
+- **Volume is set from the phone,** applied under the DAC maximum level above (100% in Spotify is that maximum). After a reboot or restart it starts at 25%, or `NTS_SPOTIFY_VOLUME` (0–100).
+- **Android can't log in yet.** The Spotify app on Android currently fails to connect to the Pi ([go-librespot issue #458](https://github.com/devgianlu/go-librespot/issues/458)). iPhone, iPad and desktop apps work.
+
+`scripts/setup.sh` downloads the pinned [go-librespot](https://github.com/devgianlu/go-librespot) release binary (64-bit Raspberry Pi OS only), checks its SHA-256, and installs it to `/usr/local/bin`. It writes `/var/lib/nts-pi-player/go-librespot/config.yml` from `scripts/go-librespot.yml.in` (re-running setup overwrites local edits) and runs go-librespot as the `go-librespot` systemd service. The name is `NTS_SPEAKER_NAME` (see AirPlay above). To skip Spotify entirely:
+
+```sh
+NTS_SPOTIFY=0 ./scripts/setup.sh
+NTS_SPOTIFY_VOLUME=40 ./scripts/setup.sh   # start Spotify at 40% instead of 25%
+```
+
+Checking on it:
+
+```sh
+systemctl status go-librespot
+journalctl -u go-librespot -n 50
+```
+
+To turn Spotify off after installing: `sudo systemctl disable --now go-librespot`.
+
 ---
 
 ## Without an encoder

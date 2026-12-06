@@ -27,6 +27,8 @@ class DacStatusTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self._tmp.name)
         self.status = self.root / "Pro" / "pcm0p" / "sub0" / "status"
         self.status.parent.mkdir(parents=True)
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -65,16 +67,50 @@ class DacStatusTests(unittest.IsolatedAsyncioTestCase):
         ok = await receiver.wait_dac_free("Pro", timeout=0.1, interval=0.01, proc_root=self.root)
         self.assertFalse(ok)
 
-    async def test_wait_held_by_ignores_other_owners(self):
-        self.status.write_text("state: RUNNING\nowner_pid   : 999\n")
+    def _proc_entry(self, pid, comm=None, tgid=None):
+        d = self.proc / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        if comm is not None:
+            (d / "comm").write_text(comm)
+        if tgid is not None:
+            (d / "status").write_text(f"Name:\tx\nTgid:\t{tgid}\nPid:\t{pid}\n")
+
+    def test_owner_name_via_tgid(self):
+        self.status.write_text("state: RUNNING\nowner_pid   : 200\n")
+        self._proc_entry(200, tgid=100)
+        self._proc_entry(100, comm="mpv\n")
+        self.assertEqual(
+            receiver.dac_owner_name("Pro", proc_root=self.root, proc=self.proc), "mpv")
+
+    def test_owner_name_falls_back_to_comm(self):
+        self.status.write_text("state: RUNNING\nowner_pid   : 200\n")
+        self._proc_entry(200, comm="go-librespot\n")
+        self.assertEqual(
+            receiver.dac_owner_name("Pro", proc_root=self.root, proc=self.proc), "go-librespot")
+
+    def test_owner_name_none_when_free_or_unknown(self):
+        self.status.write_text("closed\n")
+        self.assertIsNone(receiver.dac_owner_name("Pro", proc_root=self.root, proc=self.proc))
+        self.assertIsNone(receiver.dac_owner_name(None, proc_root=self.root, proc=self.proc))
+
+    def test_owner_name_none_when_process_gone(self):
+        self.status.write_text("state: RUNNING\nowner_pid   : 200\n")
+        self.assertIsNone(receiver.dac_owner_name("Pro", proc_root=self.root, proc=self.proc))
+
+    async def test_wait_allow_returns_for_allowed_owner(self):
+        self.status.write_text("state: RUNNING\nowner_pid   : 200\n")
+        self._proc_entry(200, comm="shairport-sync\n")
         ok = await receiver.wait_dac_free("Pro", timeout=5.0, interval=0.01,
-                                          proc_root=self.root, held_by=123)
+                                          proc_root=self.root, proc=self.proc,
+                                          allow=frozenset({"shairport-sync"}))
         self.assertTrue(ok)
 
-    async def test_wait_held_by_waits_for_that_owner(self):
-        self.status.write_text("state: RUNNING\nowner_pid   : 123\n")
+    async def test_wait_allow_times_out_for_other_owner(self):
+        self.status.write_text("state: RUNNING\nowner_pid   : 200\n")
+        self._proc_entry(200, comm="mpv\n")
         ok = await receiver.wait_dac_free("Pro", timeout=0.1, interval=0.01,
-                                          proc_root=self.root, held_by=123)
+                                          proc_root=self.root, proc=self.proc,
+                                          allow=frozenset({"shairport-sync"}))
         self.assertFalse(ok)
 
     async def test_wait_free_unknown_returns_immediately(self):
@@ -141,7 +177,8 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertIsNone(s.handle_item("core", "asar", b"Artist"))
         self.assertIsNone(s.handle_item("core", "asal", b"Album"))
         self.assertEqual(s.handle_item("ssnc", "mden", b""), "changed")
-        self.assertEqual((s.title, s.artist, s.album), ("Title", "Artist", "Album"))
+        t = s.tracks["airplay"]
+        self.assertEqual((t.title, t.artist, t.album), ("Title", "Artist", "Album"))
 
     def test_track_field_outside_bundle_reports_changed(self):
         s = receiver.ReceiverState()
@@ -150,23 +187,25 @@ class ReceiverStateTests(unittest.TestCase):
     def test_snam_sets_client(self):
         s = receiver.ReceiverState()
         self.assertEqual(s.handle_item("ssnc", "snam", "Andrew’s iPhone".encode()), "changed")
-        self.assertEqual(s.client, "Andrew’s iPhone")
+        self.assertEqual(s.tracks["airplay"].client, "Andrew’s iPhone")
 
     def test_snam_new_client_clears_track(self):
         s = receiver.ReceiverState()
         s.handle_item("ssnc", "snam", b"A")
         s.handle_item("core", "minm", b"Song")
         s.handle_item("ssnc", "snam", b"B")
-        self.assertEqual((s.client, s.title), ("B", ""))
+        t = s.tracks["airplay"]
+        self.assertEqual((t.client, t.title), ("B", ""))
 
     def test_pict_sets_art_and_version(self):
         s = receiver.ReceiverState()
+        s.source = "airplay"
         self.assertEqual(s.handle_item("ssnc", "PICT", b"\xff\xd8jpeg"), "changed")
-        self.assertEqual(s.art_type, "image/jpeg")
-        self.assertEqual(s.message()["artwork"], "/receiver/artwork?v=1")
+        self.assertEqual(s.tracks["airplay"].art_type, "image/jpeg")
+        self.assertEqual(s.message()["artwork"], "/receiver/artwork?v=airplay-1")
         s.handle_item("ssnc", "PICT", b"\x89PNGdata")
-        self.assertEqual(s.art_type, "image/png")
-        self.assertEqual(s.message()["artwork"], "/receiver/artwork?v=2")
+        self.assertEqual(s.tracks["airplay"].art_type, "image/png")
+        self.assertEqual(s.message()["artwork"], "/receiver/artwork?v=airplay-2")
         s.handle_item("ssnc", "PICT", b"")
         self.assertIsNone(s.message()["artwork"])
 
@@ -188,13 +227,73 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertIsNone(s.handle_item("ssnc", "clip", b"10.0.0.2"))
         self.assertIsNone(s.handle_item("core", "mper", b"\x00"))
 
-    def test_clear_track(self):
+    def test_clear(self):
         s = receiver.ReceiverState()
+        s.source = "airplay"
         s.handle_item("core", "minm", b"T")
         s.handle_item("ssnc", "PICT", b"\xff\xd8x")
-        s.clear_track()
+        s.clear("airplay")
         m = s.message()
         self.assertEqual((m["title"], m["artwork"]), ("", None))
+
+    def test_generation_starts_at_zero(self):
+        self.assertEqual(receiver.ReceiverState().generation, 0)
+
+    def test_message_shows_source_in_charge(self):
+        s = receiver.ReceiverState()
+        s.tracks["airplay"].title = "A"
+        s.tracks["spotify"].title = "S"
+        s.source = "spotify"
+        self.assertEqual(s.message()["title"], "S")
+        s.source = None
+        self.assertEqual(s.message()["title"], "")
+
+    def test_artwork_url_carries_source(self):
+        s = receiver.ReceiverState()
+        s.set_art("spotify", b"\xff\xd8x")
+        s.source = "spotify"
+        self.assertEqual(s.message()["artwork"], "/receiver/artwork?v=spotify-1")
+
+    def test_clear_keeps_art_version_monotonic(self):
+        s = receiver.ReceiverState()
+        s.set_art("spotify", b"\xff\xd8x")
+        s.set_art("spotify", b"\xff\xd8y")
+        s.clear("spotify")
+        s.set_art("spotify", b"\xff\xd8z")
+        s.source = "spotify"
+        self.assertTrue(s.message()["artwork"].endswith("spotify-4"))
+
+    def test_clear_without_art_keeps_version(self):
+        s = receiver.ReceiverState()
+        s.clear("spotify")
+        self.assertEqual(s.tracks["spotify"].art_version, 0)
+
+    def test_set_art_png_and_empty(self):
+        s = receiver.ReceiverState()
+        s.set_art("spotify", b"\x89PNGdata")
+        self.assertEqual(s.tracks["spotify"].art_type, "image/png")
+        s.set_art("spotify", None)
+        self.assertIsNone(s.tracks["spotify"].art)
+        self.assertEqual(s.tracks["spotify"].art_type, "")
+
+    def test_set_spotify_metadata(self):
+        # go-librespot's metadata event carries no context_uri (it comes
+        # with will_play/playing), so metadata must leave it alone.
+        s = receiver.ReceiverState()
+        s.tracks["spotify"].context_uri = "spotify:album:2"
+        s.set_spotify_metadata({
+            "name": "T", "artist_names": ["A", "B"], "album_name": "L",
+            "uri": "spotify:track:1",
+        })
+        t = s.tracks["spotify"]
+        self.assertEqual((t.title, t.artist, t.album), ("T", "A, B", "L"))
+        self.assertEqual((t.uri, t.context_uri), ("spotify:track:1", "spotify:album:2"))
+
+    def test_airplay_items_go_to_airplay_buffer_only(self):
+        s = receiver.ReceiverState()
+        s.handle_item("core", "minm", b"X")
+        self.assertEqual(s.tracks["airplay"].title, "X")
+        self.assertEqual(s.tracks["spotify"].title, "")
 
 
 class MetadataReaderTests(unittest.IsolatedAsyncioTestCase):

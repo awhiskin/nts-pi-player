@@ -24,13 +24,14 @@ alsa = {
 sessioncontrol = {
     // Tell the backend AirPlay is starting. It stops NTS and replies once
     // the DAC is free; wait_for_completion makes shairport-sync wait for
-    // that before it opens the DAC. -m 5: a dead backend delays AirPlay
-    // by at most 5 s rather than blocking it.
-    run_this_before_play_begins = "/usr/bin/curl -fsS -m 5 -X POST @BACKEND@/receiver/airplay/begin";
+    // that before it opens the DAC. -m 10: long enough for the backend to
+    // end a Spotify session and wait for the DAC, while a dead backend
+    // delays AirPlay by at most 10 s rather than blocking it.
+    run_this_before_play_begins = "/usr/bin/curl -fsS -m 10 -X POST @BACKEND@/receiver/airplay/begin";
     // Also on going active again (a phone resuming after a pause long
     // enough to have handed the Pi back to NTS): play doesn't "begin"
     // again in that case, but this hook does run, and blocks.
-    run_this_before_entering_active_state = "/usr/bin/curl -fsS -m 5 -X POST @BACKEND@/receiver/airplay/begin";
+    run_this_before_entering_active_state = "/usr/bin/curl -fsS -m 10 -X POST @BACKEND@/receiver/airplay/begin";
     // AirPlay is over (play ended and nothing new started within
     // active_state_timeout): the backend hands the Pi back to NTS, idle.
     run_this_after_exiting_active_state = "/usr/bin/curl -fsS -m 5 -X POST @BACKEND@/receiver/airplay/end";

@@ -15,6 +15,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
@@ -55,29 +56,55 @@ def dac_status(
     return ("busy", int(m.group(1)) if m else None)
 
 
+def dac_owner_name(
+    card: Optional[str],
+    proc_root: Path = PROC_ASOUND,
+    proc: Path = Path("/proc"),
+) -> Optional[str]:
+    """Process name (comm) of whoever has the DAC open, or None when it's
+    free, unknown or the owner has gone. The kernel reports the owning
+    thread; the name comes from its thread-group leader, since threads
+    can carry their own names."""
+    status, pid = dac_status(card, proc_root=proc_root)
+    if status != "busy" or pid is None:
+        return None
+    tgid = pid
+    try:
+        for line in (proc / str(pid) / "status").read_text().splitlines():
+            if line.startswith("Tgid:"):
+                tgid = int(line.split()[1])
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return (proc / str(tgid) / "comm").read_text().strip() or None
+    except OSError:
+        return None
+
+
 async def wait_dac_free(
     card: Optional[str],
-    timeout: float = 2.0,
+    timeout: float = 1.5,
     interval: float = 0.05,
     proc_root: Path = PROC_ASOUND,
-    held_by: Optional[int] = None,
+    allow: frozenset[str] = frozenset(),
+    proc: Path = Path("/proc"),
 ) -> bool:
-    """Wait until the DAC is free. True when free (or unknowable), False
-    if it was still busy after `timeout` seconds. With `held_by`, only
-    wait while that pid (or an unknown owner) has it: someone else
-    holding it — AirPlay, on a resume — isn't worth waiting for."""
+    """Wait until the DAC is free. True when free (or unknowable), or when
+    its owner is one of the `allow` process names (a receiver we're happy
+    to share with); False if still held by someone else after `timeout`."""
     deadline = time.monotonic() + timeout
     while True:
-        status, owner = dac_status(card, proc_root=proc_root)
+        status, _ = dac_status(card, proc_root=proc_root)
         if status != "busy":
             return True
-        if held_by is not None and owner is not None and owner != held_by:
+        owner = dac_owner_name(card, proc_root=proc_root, proc=proc)
+        if owner is not None and owner in allow:
             return True
         if time.monotonic() >= deadline:
-            log.warning("DAC %s still busy (owner pid %s) after %.1fs", card, owner, timeout)
+            log.warning("DAC %s still busy (owner %s) after %.1fs", card, owner, timeout)
             return False
         await asyncio.sleep(interval)
-
 
 
 # --- dropping an AirPlay session ---------------------------------------------
@@ -158,40 +185,81 @@ class MetadataParser:
 _TRACK_FIELDS = {"minm": "title", "asar": "artist", "asal": "album"}
 
 
+@dataclass
+class TrackInfo:
+    """What one source says it's playing."""
+
+    client: str = ""
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    art: Optional[bytes] = None
+    art_type: str = ""
+    art_version: int = 0
+    uri: str = ""  # Spotify only
+    context_uri: str = ""  # Spotify only
+
+
 class ReceiverState:
-    """Who's in charge of the DAC (None = NTS, "airplay") plus what the
-    AirPlay sender has told us about itself and the current track."""
+    """Who's in charge of the DAC (None = NTS, else a receiver source:
+    "airplay" or "spotify") plus what each source has told us about its
+    current track. `generation` is for the app to tell stale events apart."""
 
     def __init__(self) -> None:
         self.source: Optional[str] = None
-        self.client = ""
-        self.title = ""
-        self.artist = ""
-        self.album = ""
-        self.art: Optional[bytes] = None
-        self.art_type = ""
-        self.art_version = 0
+        self.generation = 0
+        self.tracks: dict[str, TrackInfo] = {
+            "airplay": TrackInfo(),
+            "spotify": TrackInfo(),
+        }
         self._in_bundle = False
 
+    def display(self) -> TrackInfo:
+        return self.tracks[self.source] if self.source else TrackInfo()
+
     def message(self) -> dict:
+        t = self.display()
         return {
             "type": "receiver",
             "source": self.source,
-            "client": self.client,
-            "title": self.title,
-            "artist": self.artist,
-            "album": self.album,
-            "artwork": f"/receiver/artwork?v={self.art_version}" if self.art else None,
+            "client": t.client,
+            "title": t.title,
+            "artist": t.artist,
+            "album": t.album,
+            "artwork": f"/receiver/artwork?v={self.source}-{t.art_version}" if t.art else None,
         }
 
-    def clear_track(self) -> None:
-        self.title = self.artist = self.album = ""
-        self.art = None
-        self.art_type = ""
+    def clear(self, source: str) -> None:
+        """Forget a source's track. art_version keeps counting up so an
+        artwork URL is never reused for different art."""
+        old = self.tracks[source]
+        fresh = TrackInfo()
+        fresh.art_version = old.art_version + 1 if old.art else old.art_version
+        self.tracks[source] = fresh
+
+    def set_art(self, source: str, data: Optional[bytes]) -> None:
+        t = self.tracks[source]
+        if data:
+            t.art = data
+            t.art_type = "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+            t.art_version += 1
+        else:
+            t.art = None
+            t.art_type = ""
+
+    def set_spotify_metadata(self, data: dict) -> None:
+        t = self.tracks["spotify"]
+        t.title = data.get("name", "")
+        t.artist = ", ".join(data.get("artist_names") or [])
+        t.album = data.get("album_name", "")
+        t.uri = data.get("uri", "")
+        # No context_uri here: go-librespot's metadata event doesn't carry
+        # it; the app takes it from will_play/playing and /status.
 
     def handle_item(self, type_: str, code: str, data: bytes) -> Optional[str]:
-        """Apply one metadata item. Returns "resume", "pause", "changed"
-        (worth re-broadcasting) or None."""
+        """Apply one AirPlay metadata item. Returns "resume", "pause",
+        "changed" (worth re-broadcasting) or None."""
+        t = self.tracks["airplay"]
         if type_ == "ssnc":
             if code in ("pbeg", "pres", "prsm"):
                 # pres is AirPlay 2's resume; prsm is deprecated but still
@@ -210,22 +278,17 @@ class ReceiverState:
                 return "changed"
             if code == "snam":
                 name = data.decode("utf-8", errors="replace")
-                if self.client and name != self.client:
-                    self.clear_track()
-                self.client = name
+                if t.client and name != t.client:
+                    self.clear("airplay")
+                    t = self.tracks["airplay"]
+                t.client = name
                 return "changed"
             if code == "PICT":
-                if data:
-                    self.art = data
-                    self.art_type = "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
-                    self.art_version += 1
-                else:
-                    self.art = None
-                    self.art_type = ""
+                self.set_art("airplay", data)
                 return None if self._in_bundle else "changed"
             return None
         if type_ == "core" and code in _TRACK_FIELDS:
-            setattr(self, _TRACK_FIELDS[code], data.decode("utf-8", errors="replace"))
+            setattr(t, _TRACK_FIELDS[code], data.decode("utf-8", errors="replace"))
             return None if self._in_bundle else "changed"
         return None
 

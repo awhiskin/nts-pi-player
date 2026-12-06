@@ -1,0 +1,25 @@
+# nts-pi-player: go-librespot config, rendered by scripts/setup.sh.
+# Re-running setup overwrites local edits.
+device_name: "@DEVICE_NAME@"
+device_type: speaker
+audio_backend: alsa
+audio_device: "@AUDIO_DEVICE@"
+# No ALSA mixer: volume is applied in software, under the DAC's level.
+mixer_device: ''
+# Start at this volume (0-100, NTS_SPOTIFY_VOLUME) after every restart or
+# reboot, rather than the last level someone left it at.
+volume_steps: 100
+initial_volume: @SPOTIFY_VOLUME@
+ignore_last_volume: true
+bitrate: 320
+zeroconf_enabled: true
+zeroconf_backend: avahi
+credentials:
+  type: zeroconf
+  zeroconf:
+    persist_credentials: false
+# Events and control for the backend, this machine only.
+server:
+  enabled: true
+  address: localhost
+  port: 3678

@@ -20,10 +20,11 @@ from backend.receiver import (
     MetadataReader,
     ReceiverState,
     dac_card,
-    dac_status,
+    dac_owner_name,
     drop_airplay_session,
     wait_dac_free,
 )
+from backend.spotify import SpotifyClient, fetch_bytes
 
 LIVE_STREAMS = {
     "channel-1": "https://stream-relay-geo.ntslive.net/stream",
@@ -118,13 +119,17 @@ _schedule_kick = asyncio.Event()      # set by triggers (play/pause)
 # it runs to completion, the player is stopped and now_playing goes idle.
 _pause_auto_stop_task: Optional[asyncio.Task] = None
 
-# Who's in charge of the DAC: None = NTS, "airplay" = shairport-sync.
+# Who's in charge of the DAC: None = NTS, else "airplay" (shairport-sync)
+# or "spotify" (go-librespot).
 receiver_state = ReceiverState()
 # The DAC's ALSA card id (e.g. "Pro"), set at startup. None = can't tell
 # (dev machine), which turns the DAC-busy checks into no-ops.
 AUDIO_CARD: Optional[str] = None
 _receiver_pause_end_task: Optional[asyncio.Task] = None
 _receiver_begin_task: Optional[asyncio.Task] = None
+# The program each receiver source plays through, as the DAC's owner
+# shows up in /proc (see dac_owner_name).
+RECEIVER_OWNER = {"airplay": "shairport-sync", "spotify": "go-librespot"}
 
 now_playing: dict = {
     "state": "idle",
@@ -198,48 +203,98 @@ async def on_encoder_event(event: EncoderEvent) -> None:
     await broadcast({"type": "encoder", **event})
 
 
-# ── AirPlay receiver ────────────────────────────────────────────────
+# ── Receivers (AirPlay, Spotify) ────────────────────────────────────
 
 async def push_receiver() -> None:
     await broadcast(receiver_state.message())
 
 
-async def receiver_begin() -> None:
-    """AirPlay is starting: stop NTS completely and hand over the DAC.
-    Returns once the DAC is actually free (capped), because
-    shairport-sync's begin hook waits for this before opening it.
-    Idempotent — a second sender taking over is a no-op here. A call that
-    lands while an earlier begin is still handing over (the metadata
-    pipe's `pbeg` and the hook race each other) waits for that one."""
+async def receiver_begin(source: str) -> None:
+    """A receiver ("airplay" or "spotify") is starting: stop NTS and any
+    other receiver, and hand it the DAC. Last started wins. Returns once
+    the DAC is actually free (capped), because shairport-sync's begin
+    hook waits for this before opening it.
+
+    Idempotent for the source already in charge — a call that lands while
+    that source's hand-over is still running (the metadata pipe's `pbeg`
+    and the hook race each other) waits for it. A different source
+    doesn't wait for an older hand-over; it does its own."""
     global _receiver_begin_task
     _cancel_receiver_pause_end()
-    if receiver_state.source != "airplay":
-        receiver_state.source = "airplay"
-        _receiver_begin_task = asyncio.create_task(_hand_over_to_receiver())
-    if _receiver_begin_task is not None and not _receiver_begin_task.done():
-        await asyncio.shield(_receiver_begin_task)
+    if receiver_state.source != source:
+        previous = receiver_state.source
+        receiver_state.generation += 1
+        receiver_state.source = source
+        _receiver_begin_task = asyncio.create_task(
+            _hand_over_to_receiver(source, receiver_state.generation, previous)
+        )
+    task = _receiver_begin_task
+    if task is not None and not task.done():
+        await asyncio.shield(task)
 
 
-async def _hand_over_to_receiver() -> None:
+def _receiver_current(source: str, generation: int) -> bool:
+    """Is this hand-over still the one in charge?"""
+    return receiver_state.source == source and receiver_state.generation == generation
+
+
+async def _hand_over_to_receiver(
+    source: str, generation: int, previous: Optional[str] = None
+) -> None:
     await player.stop()
     _reset_now_playing()
     await push_now_playing()
+    # Every step that stops another receiver re-checks that this
+    # hand-over is still current, so a stale one can't stop the source
+    # that has since taken over.
+    if (
+        source != "airplay"
+        and _receiver_current(source, generation)
+        and (previous == "airplay" or dac_owner_name(AUDIO_CARD) == "shairport-sync")
+    ):
+        await drop_airplay_session()
+        # Its end hook will be ignored (AirPlay isn't in charge), so
+        # forget its track here.
+        receiver_state.clear("airplay")
+    if (
+        source != "spotify"
+        and _receiver_current(source, generation)
+        and await spotify.has_session()
+        and _receiver_current(source, generation)
+    ):
+        # Even a paused session: it would otherwise fail to resume later
+        # while someone else has the DAC.
+        await _end_spotify_session()
+    if not _receiver_current(source, generation):
+        return
     dimmer.on_activity()
     await push_receiver()
-    # Only mpv letting go matters here. On a resume after the pause
-    # backstop, AirPlay itself still holds the DAC.
-    await wait_dac_free(AUDIO_CARD, held_by=player.pid)
+    # The source itself may already hold the DAC (a resume after the pause
+    # backstop) — don't wait for it to let go.
+    await wait_dac_free(AUDIO_CARD, allow=frozenset({RECEIVER_OWNER[source]}))
 
 
-async def receiver_end() -> None:
-    """AirPlay is over: back to NTS, idle. Idempotent."""
-    _cancel_receiver_pause_end()
-    if receiver_state.source is None:
+async def receiver_end(source: str) -> None:
+    """A receiver's session is over: back to NTS, idle. Ignored unless
+    that source is the one in charge (an AirPlay end hook arriving after
+    Spotify took over mustn't hand the Pi back to NTS)."""
+    if receiver_state.source != source:
         return
+    _cancel_receiver_pause_end()
     receiver_state.source = None
-    receiver_state.client = ""
-    receiver_state.clear_track()
+    if source != "spotify":
+        # A Spotify session outlives the pause backstop (go-librespot may
+        # not resend metadata on resume), so its track stays; `inactive`
+        # and _end_spotify_session() clear it.
+        receiver_state.clear(source)
     await push_receiver()
+
+
+def _arm_receiver_pause_end(source: str) -> None:
+    """Start (or restart) the pause backstop for `source`."""
+    global _receiver_pause_end_task
+    _cancel_receiver_pause_end()
+    _receiver_pause_end_task = asyncio.create_task(_receiver_pause_end_runner(source))
 
 
 def _cancel_receiver_pause_end() -> None:
@@ -250,30 +305,169 @@ def _cancel_receiver_pause_end() -> None:
         task.cancel()
 
 
-async def _receiver_pause_end_runner() -> None:
+async def _receiver_pause_end_runner(source: str) -> None:
     try:
         await asyncio.sleep(RECEIVER_PAUSE_END_SECONDS)
     except asyncio.CancelledError:
         return
-    await receiver_end()
+    await receiver_end(source)
 
 
 async def on_metadata_item(type_: str, code: str, data: bytes) -> None:
-    global _receiver_pause_end_task
     event = receiver_state.handle_item(type_, code, data)
     if event == "resume":
         if receiver_state.source is None:
             # The phone resumed after the pause backstop handed the Pi
             # back to NTS. No begin hook fires for that, so begin here.
-            await receiver_begin()
-        else:
+            await receiver_begin("airplay")
+        elif receiver_state.source == "airplay":
             _cancel_receiver_pause_end()
     elif event == "pause":
-        if receiver_state.source is not None:
-            _cancel_receiver_pause_end()
-            _receiver_pause_end_task = asyncio.create_task(_receiver_pause_end_runner())
-    elif event == "changed" and receiver_state.source is not None:
+        if receiver_state.source == "airplay":
+            _arm_receiver_pause_end("airplay")
+    elif event == "changed" and receiver_state.source == "airplay":
         await push_receiver()
+
+
+# ── Spotify (go-librespot) ──────────────────────────────────────────
+
+# The receiver generation whose busy-on-load error was already answered
+# with a reload: one reload per hand-over, so a DAC that stays busy can't
+# make us loop.
+_spotify_reloaded_generation: Optional[int] = None
+# Cover-art downloads in flight (held so they aren't garbage-collected).
+_spotify_art_tasks: set[asyncio.Task] = set()
+
+
+async def _end_spotify_session() -> None:
+    """Disconnect the phone and forget its track."""
+    await spotify.stop()
+    receiver_state.clear("spotify")
+
+
+async def on_spotify_event(type_: str, data: dict) -> None:
+    if type_ == "active":
+        # Someone picked the Pi in Spotify: free the DAC now, before
+        # go-librespot tries to open it.
+        await receiver_begin("spotify")
+        # Nothing may follow (nothing queued, or the load fails): hand
+        # back to NTS unless will_play/playing (via begin) cancels this.
+        _arm_receiver_pause_end("spotify")
+    elif type_ in ("will_play", "playing"):
+        if "context_uri" in data:
+            # Only these events (and /status) carry it, not metadata.
+            receiver_state.tracks["spotify"].context_uri = data["context_uri"] or ""
+        if receiver_state.source == "spotify":
+            _cancel_receiver_pause_end()
+        await receiver_begin("spotify")
+    elif type_ == "playback_error":
+        if _is_busy_load_error(data):
+            await _reload_after_busy(data)
+    elif type_ in ("paused", "not_playing", "stopped"):
+        if receiver_state.source == "spotify":
+            _arm_receiver_pause_end("spotify")
+    elif type_ == "inactive":
+        await receiver_end("spotify")
+        receiver_state.clear("spotify")
+    elif type_ == "metadata":
+        await _apply_spotify_track(data)
+
+
+def _is_busy_load_error(data: dict) -> bool:
+    return (
+        data.get("stage") == "load"
+        and "busy" in str(data.get("message", "")).lower()
+    )
+
+
+async def _reload_after_busy(data: dict) -> None:
+    """go-librespot found the DAC busy loading a track and won't retry:
+    take the DAC, then reload the track (once per hand-over) unless
+    another source has taken over meanwhile."""
+    global _spotify_reloaded_generation
+    await receiver_begin("spotify")
+    generation = receiver_state.generation
+    if receiver_state.source != "spotify":
+        return
+    # Like `active`: if no playback follows (reload skipped or failed),
+    # hand back to NTS; will_play/playing from the reload cancel this.
+    _arm_receiver_pause_end("spotify")
+    if _spotify_reloaded_generation == generation:
+        return
+    if data.get("uri"):
+        uri, context_uri = data["uri"], data.get("context_uri", "")
+    else:
+        track = receiver_state.tracks["spotify"]
+        uri, context_uri = track.uri, track.context_uri
+    if not uri:
+        return
+    _spotify_reloaded_generation = generation
+    await spotify.play(context_uri or uri, skip_to_uri=uri)
+
+
+async def _apply_spotify_track(data: dict) -> None:
+    """Load a Spotify track's metadata into its buffer, start fetching its
+    cover, and show it if Spotify is in charge."""
+    previous_uri = receiver_state.tracks["spotify"].uri
+    receiver_state.set_spotify_metadata(data)
+    cover_url = data.get("album_cover_url")
+    if not cover_url and receiver_state.tracks["spotify"].uri != previous_uri:
+        # A new track with no cover: don't leave the old one showing.
+        receiver_state.set_art("spotify", None)
+    if cover_url:
+        task = asyncio.create_task(
+            _fetch_spotify_art(cover_url, receiver_state.tracks["spotify"].uri)
+        )
+        _spotify_art_tasks.add(task)
+        task.add_done_callback(_spotify_art_tasks.discard)
+    if receiver_state.source == "spotify":
+        await push_receiver()
+
+
+async def _fetch_spotify_art(url: str, uri: str) -> None:
+    try:
+        art = await fetch_bytes(url, timeout=3.0)
+        # The track may have changed (or the session ended) meanwhile.
+        if not art or receiver_state.tracks["spotify"].uri != uri:
+            return
+        receiver_state.set_art("spotify", art)
+        if receiver_state.source == "spotify":
+            await push_receiver()
+    except Exception:
+        log.exception("Spotify cover art failed")
+
+
+async def on_spotify_connect() -> None:
+    """(Re)connected to go-librespot, which doesn't replay state: catch
+    up on a session that started or changed while we weren't listening."""
+    st = await spotify.status()
+    if not st:
+        # No session (e.g. go-librespot restarted): if Spotify was in
+        # charge, nothing else will ever end it.
+        await receiver_end("spotify")
+        receiver_state.clear("spotify")
+        return
+    await _apply_spotify_track(st.get("track") or {})
+    receiver_state.tracks["spotify"].context_uri = st.get("context_uri") or ""
+    if not st.get("paused") and not st.get("stopped"):
+        await receiver_begin("spotify")
+    elif receiver_state.source == "spotify":
+        _arm_receiver_pause_end("spotify")
+
+
+async def on_spotify_disconnect() -> None:
+    """Lost go-librespot's events (crashed, restarted or stopped): an
+    `inactive` may never come, so start the backstop. A reconnect that
+    finds the session playing re-begins, which cancels it."""
+    if receiver_state.source == "spotify":
+        _arm_receiver_pause_end("spotify")
+
+
+spotify = SpotifyClient(
+    on_event=on_spotify_event,
+    on_connect=on_spotify_connect,
+    on_disconnect=on_spotify_disconnect,
+)
 
 
 def _cancel_pause_auto_stop() -> None:
@@ -659,9 +853,11 @@ async def lifespan(_app: FastAPI):
     recent_task = asyncio.create_task(_recent_refresh_loop())
     metadata_reader = MetadataReader(AIRPLAY_METADATA_PIPE, on_metadata_item)
     metadata_reader.start()
+    spotify.start()
     try:
         yield
     finally:
+        await spotify.close()
         await metadata_reader.stop()
         for task in (schedule_task, recent_task):
             task.cancel()
@@ -705,24 +901,25 @@ def _require_loopback(request: Request) -> None:
 @app.post("/receiver/airplay/begin")
 async def airplay_begin(request: Request) -> dict:
     _require_loopback(request)
-    await receiver_begin()
+    await receiver_begin("airplay")
     return {"ok": True}
 
 
 @app.post("/receiver/airplay/end")
 async def airplay_end(request: Request) -> dict:
     _require_loopback(request)
-    await receiver_end()
+    await receiver_end("airplay")
     return {"ok": True}
 
 
 @app.get("/receiver/artwork")
 def receiver_artwork() -> Response:
-    if not receiver_state.art:
+    track = receiver_state.display()
+    if not track.art:
         raise HTTPException(status_code=404)
     return Response(
-        receiver_state.art,
-        media_type=receiver_state.art_type,
+        track.art,
+        media_type=track.art_type,
         headers={"Cache-Control": "no-store"},
     )
 
@@ -889,14 +1086,10 @@ async def _handle_play(card_id: Optional[str], queue: Optional[list[str]] = None
         now_playing["error_message"] = "Not available"
         await push_now_playing()
         return
-    # The DAC is held by someone other than mpv: a (probably paused)
-    # AirPlay session. Ask shairport-sync to let go first.
-    status, owner = dac_status(AUDIO_CARD)
-    if status == "busy" and owner != player.pid:
-        await drop_airplay_session()
-        await wait_dac_free(AUDIO_CARD)
-    # AirPlay may have started while we were dropping; if so it wins, and
-    # begin has already reset now_playing.
+    if await _release_receivers_for_nts():
+        await wait_dac_free(AUDIO_CARD, timeout=2.0, allow=frozenset({"mpv"}))
+    # A receiver may have started while we were stopping the others; if
+    # so it wins, and begin has already reset now_playing.
     if receiver_state.source:
         return
     try:
@@ -905,6 +1098,37 @@ async def _handle_play(card_id: Optional[str], queue: Optional[list[str]] = None
         now_playing["state"] = "error"
         now_playing["error_message"] = f"Playback error: {exc}"
         await push_now_playing()
+
+
+async def _release_receivers_for_nts() -> bool:
+    """Before NTS plays: ask whichever receiver still holds the DAC (a
+    paused AirPlay or Spotify session) to let go, and end any Spotify
+    session even if it doesn't hold the DAC (paused Spotify doesn't, but
+    would fail to resume later). Stops as soon as a receiver takes over.
+    True if anything was asked to stop."""
+    stopped = False
+    spotify_stopped = False
+    owner = dac_owner_name(AUDIO_CARD)
+    if owner is not None and owner != "mpv":
+        # Ask the owner to let go: AirPlay unless it's go-librespot,
+        # Spotify unless it's shairport-sync (so an unknown owner gets
+        # both, best-effort).
+        if owner != "go-librespot":
+            await drop_airplay_session()
+            receiver_state.clear("airplay")
+            stopped = True
+        if owner != "shairport-sync" and not receiver_state.source:
+            await _end_spotify_session()
+            stopped = spotify_stopped = True
+    if (
+        not spotify_stopped
+        and not receiver_state.source
+        and await spotify.has_session()
+        and not receiver_state.source
+    ):
+        await _end_spotify_session()
+        stopped = True
+    return stopped
 
 
 def resolve_play_url(card_id: Optional[str]) -> Optional[str]:
