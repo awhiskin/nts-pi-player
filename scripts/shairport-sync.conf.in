@@ -4,8 +4,11 @@
 // docs/superpowers/specs/2026-12-06-airplay-receiver-design.md.
 
 general = {
-    // The AirPlay speaker name: the Pi's hostname, first letter capitalised.
-    name = "%H";
+    // The name in the AirPlay menu (NTS_AIRPLAY_NAME; "%H" = the hostname).
+    name = "@AIRPLAY_NAME@";
+    // Starting AirPlay volume after a reboot or restart (NTS_AIRPLAY_VOLUME):
+    // -30.0 (quietest) to 0.0 (loudest). Under the DAC ceiling either way.
+    default_airplay_volume = @AIRPLAY_VOLUME@;
 };
 
 alsa = {

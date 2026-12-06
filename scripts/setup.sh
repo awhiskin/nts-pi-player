@@ -253,7 +253,9 @@ fi
 # when AirPlay is over. Trixie's shairport-sync package is built without
 # AirPlay 2 and nqptp isn't packaged, so both are built from source at
 # pinned tags (a few minutes on a Pi; skipped when already installed).
-# Skip the whole step with NTS_AIRPLAY=0.
+# Skip the whole step with NTS_AIRPLAY=0. NTS_AIRPLAY_NAME sets the name in
+# the AirPlay menu (default "Pi Speakers"; "%H" = the hostname) and
+# NTS_AIRPLAY_VOLUME the starting volume, -30 to 0 (default -10).
 # See docs/superpowers/specs/2026-12-06-airplay-receiver-design.md.
 
 SHAIRPORT_TAG="5.6.3"
@@ -261,9 +263,23 @@ NQPTP_TAG="1.2.9"
 AIRPLAY_PIPE_DIR="/run/nts-pi-player"
 AIRPLAY_PIPE="${AIRPLAY_PIPE_DIR}/airplay-metadata"
 
+AIRPLAY_NAME="${NTS_AIRPLAY_NAME:-Pi Speakers}"
+AIRPLAY_VOLUME="${NTS_AIRPLAY_VOLUME:--10}"
+
 if [ "${NTS_AIRPLAY:-1}" = "0" ]; then
   step "Skipping AirPlay receiver (NTS_AIRPLAY=0)"
 else
+  # Check the settings before spending minutes on a build.
+  case "${AIRPLAY_NAME}" in
+    ""|*'"'*|*\\*) die "NTS_AIRPLAY_NAME must be non-empty and can't contain \" or \\." ;;
+  esac
+  if ! [[ "${AIRPLAY_VOLUME}" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] \
+     || ! awk -v v="${AIRPLAY_VOLUME}" 'BEGIN { exit !(v >= -30 && v <= 0) }'; then
+    die "NTS_AIRPLAY_VOLUME must be a number from -30 to 0 (got '${AIRPLAY_VOLUME}')."
+  fi
+  # shairport-sync wants a decimal point in it.
+  [[ "${AIRPLAY_VOLUME}" == *.* ]] || AIRPLAY_VOLUME="${AIRPLAY_VOLUME}.0"
+
   step "Installing AirPlay receiver (shairport-sync ${SHAIRPORT_TAG}, nqptp ${NQPTP_TAG})"
   SRC_DIR="${HOME}/.cache/nts-pi-player/src"
   mkdir -p "${SRC_DIR}"
@@ -357,12 +373,16 @@ EOF
     c_red "    ! No DAC or onboard jack found; AirPlay will use ALSA's default device."
   fi
 
+  # Escape the name for the sed replacement (\, & and the | delimiter).
+  AIRPLAY_NAME_SED="$(printf '%s' "${AIRPLAY_NAME}" | sed -e 's/[\\&|]/\\&/g')"
   sed -e "s|@OUTPUT_DEVICE@|${AIRPLAY_DEVICE}|g" \
+      -e "s|@AIRPLAY_NAME@|${AIRPLAY_NAME_SED}|g" \
+      -e "s|@AIRPLAY_VOLUME@|${AIRPLAY_VOLUME}|g" \
       -e "s|@BACKEND@|http://127.0.0.1:8000|g" \
       -e "s|@METADATA_PIPE@|${AIRPLAY_PIPE}|g" \
       "${REPO_DIR}/scripts/shairport-sync.conf.in" \
     | sudo tee /etc/shairport-sync.conf >/dev/null
-  ok "/etc/shairport-sync.conf written (output ${AIRPLAY_DEVICE})"
+  ok "/etc/shairport-sync.conf written (output ${AIRPLAY_DEVICE}, starting volume ${AIRPLAY_VOLUME})"
 
   sudo systemctl daemon-reload
   # make install drops its D-Bus policy in before it creates the
@@ -377,7 +397,11 @@ EOF
   sudo systemctl restart shairport-sync
   # The backend reads the pipe; restart it so it picks up a new one.
   sudo systemctl restart nts-pi-player
-  ok "AirPlay receiver running as \"$(hostname | sed 's/./\U&/')\""
+  if [ "${AIRPLAY_NAME}" = "%H" ]; then
+    ok "AirPlay receiver running as \"$(hostname | sed 's/./\U&/')\""
+  else
+    ok "AirPlay receiver running as \"${AIRPLAY_NAME}\""
+  fi
 fi
 
 # --- 11. smoke test: play Channel 1, prompt for confirmation -----------------

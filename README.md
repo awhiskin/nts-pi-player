@@ -219,7 +219,7 @@ Before *raising* the level, turn the app volume down first (e.g. to 25%). Each +
 
 ## AirPlay
 
-The Pi is also an AirPlay 2 speaker, named after its hostname (first letter capitalised). Pick it from the AirPlay menu on an iPhone, iPad or Mac.
+The Pi is also an AirPlay 2 speaker, called "Pi Speakers" by default. Pick it from the AirPlay menu on an iPhone, iPad or Mac.
 
 - **AirPlay takes over.** Starting AirPlay stops NTS completely, as if you'd pressed stop. A second phone can take over from the first.
 - **The Pi is just a speaker while receiving.** The screen shows the sender's name and, once the phone sends it, the track title, artist, album and cover art. The knob only wakes the screen. Volume comes from the phone, applied under the DAC maximum level above, so a phone at full volume can't go past it.
@@ -229,6 +229,15 @@ The Pi is also an AirPlay 2 speaker, named after its hostname (first letter capi
 
 ```sh
 NTS_AIRPLAY=0 ./scripts/setup.sh
+```
+
+Two settings, read each time setup runs:
+
+- `NTS_AIRPLAY_NAME`: the name in the AirPlay menu. Default `Pi Speakers`; `%H` uses the Pi's hostname.
+- `NTS_AIRPLAY_VOLUME`: the AirPlay volume a phone starts at after the Pi reboots or shairport-sync restarts, from `-30` (quietest) to `0` (loudest). Default `-10`. It always plays under the DAC maximum level above.
+
+```sh
+NTS_AIRPLAY_NAME="Kitchen" NTS_AIRPLAY_VOLUME=-15 ./scripts/setup.sh
 ```
 
 How it fits together: shairport-sync plays straight to the same DAC as the NTS player. Before it starts playing it calls `POST /receiver/airplay/begin` on the backend, which stops mpv and replies once the DAC is free. When the session is over it calls `POST /receiver/airplay/end`. Both endpoints only accept calls from the Pi itself. Track info comes through a pipe at `/run/nts-pi-player/airplay-metadata`, created at boot by `/etc/tmpfiles.d/nts-pi-player-airplay.conf`.
