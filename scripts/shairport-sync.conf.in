@@ -1,0 +1,44 @@
+// shairport-sync configuration for nts-pi-player.
+// Written by scripts/setup.sh from scripts/shairport-sync.conf.in; edits
+// here are overwritten the next time setup.sh runs. See
+// docs/superpowers/specs/2026-12-06-airplay-receiver-design.md.
+
+general = {
+    // The AirPlay speaker name: the Pi's hostname, first letter capitalised.
+    name = "%H";
+};
+
+alsa = {
+    // The same DAC the NTS player uses (picked by card name, like
+    // backend/player.py). plughw, like mpv, so any sample format works.
+    output_device = "@OUTPUT_DEVICE@";
+    // No mixer_control_name: AirPlay volume is applied in software, under
+    // the DAC's Digital level that setup.sh set as the ceiling.
+    // Release the DAC between sessions so NTS can have it back.
+    disable_standby_mode = "never";
+};
+
+sessioncontrol = {
+    // Tell the backend AirPlay is starting. It stops NTS and replies once
+    // the DAC is free; wait_for_completion makes shairport-sync wait for
+    // that before it opens the DAC. -m 5: a dead backend delays AirPlay
+    // by at most 5 s rather than blocking it.
+    run_this_before_play_begins = "/usr/bin/curl -fsS -m 5 -X POST @BACKEND@/receiver/airplay/begin";
+    // Also on going active again (a phone resuming after a pause long
+    // enough to have handed the Pi back to NTS): play doesn't "begin"
+    // again in that case, but this hook does run, and blocks.
+    run_this_before_entering_active_state = "/usr/bin/curl -fsS -m 5 -X POST @BACKEND@/receiver/airplay/begin";
+    // AirPlay is over (play ended and nothing new started within
+    // active_state_timeout): the backend hands the Pi back to NTS, idle.
+    run_this_after_exiting_active_state = "/usr/bin/curl -fsS -m 5 -X POST @BACKEND@/receiver/airplay/end";
+    wait_for_completion = "yes";
+    active_state_timeout = 30.0;
+};
+
+metadata = {
+    // Sender name, track info and cover art for the Pi's screen. The FIFO
+    // is created at boot by /etc/tmpfiles.d/nts-pi-player-airplay.conf.
+    enabled = "yes";
+    include_cover_art = "yes";
+    pipe_name = "@METADATA_PIPE@";
+};

@@ -127,6 +127,14 @@ class Player:
         except FileNotFoundError:
             pass
 
+    @property
+    def pid(self) -> Optional[int]:
+        """mpv's process id while it's running. Lets the backend tell "mpv
+        has the DAC open" from "something else (AirPlay) has it"."""
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc.pid
+        return None
+
     async def play(self, url: str) -> None:
         await self._send("loadfile", url)
         await self._send("set_property", "pause", False)

@@ -805,3 +805,42 @@ body {
   min-width: 64px;
   text-align: right;
 }
+
+/* ── AirPlay receiver overlay ────────────────────────── */
+/* Full-screen, above the chrome and volume peek, while the Pi is an
+   AirPlay speaker. Laid out like Now Playing. Swallows pointer input:
+   the Pi isn't interactive while receiving. */
+.receiver-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: var(--ink);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 320ms var(--ease-out);
+}
+
+.receiver-overlay.on {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* .np-eyebrow's display:flex would otherwise beat the hidden attribute. */
+.receiver-overlay .np-eyebrow[hidden] {
+  display: none;
+}
+
+.receiver-overlay .receiver-art {
+  opacity: 0;
+}
+
+.receiver-overlay .receiver-art.has-art {
+  opacity: 1;
+}
+
+.receiver-overlay .np-show {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}

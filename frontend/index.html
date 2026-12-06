@@ -11,7 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/static/style.css?v=2" />
+    <link rel="stylesheet" href="/static/style.css?v=4" />
   </head>
   <body>
     <main id="stage">
@@ -34,7 +34,21 @@
         <div class="volume-peek-track"><div class="volume-peek-fill"></div></div>
         <span class="volume-peek-label meta-label">VOL 60</span>
       </div>
+      <div id="receiver-overlay" class="receiver-overlay" aria-hidden="true">
+        <div class="page-bg-idle"></div>
+        <div class="receiver-art page-bg-image"></div>
+        <div class="page-bg-overlay"></div>
+        <div class="np-content">
+          <div class="np-eyebrow meta-label">
+            <span class="receiver-source"></span>
+            <span class="np-eyebrow-dot receiver-client-dot" hidden>&nbsp;·&nbsp;</span>
+            <span class="receiver-client" hidden></span>
+          </div>
+          <div class="np-show receiver-title"></div>
+          <div class="np-sub receiver-sub" hidden></div>
+        </div>
+      </div>
     </main>
-    <script type="module" src="/static/carousel.js?v=4"></script>
+    <script type="module" src="/static/carousel.js?v=5"></script>
   </body>
 </html>

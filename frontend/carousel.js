@@ -1317,6 +1317,48 @@ function send(msg) {
   }
 }
 
+// ── AirPlay receiver overlay ───────────────────────────────────
+// Full-screen notice while the Pi is an AirPlay speaker (backend
+// `receiver` message; source null = NTS in charge). The backend stops
+// forwarding encoder input meanwhile, so nothing underneath moves.
+let receiverSource = null;
+
+function renderReceiver(msg) {
+  const el = document.getElementById("receiver-overlay");
+  if (!el) return;
+  const wasOn = receiverSource !== null;
+  receiverSource = msg.source || null;
+  const on = receiverSource !== null;
+  el.classList.toggle("on", on);
+  el.setAttribute("aria-hidden", on ? "false" : "true");
+  if (!on) {
+    // AirPlay over: back to Now Playing (idle), passive mode.
+    if (wasOn) goToTopLevel();
+    return;
+  }
+  const label = receiverSource === "airplay" ? "AIRPLAY" : receiverSource.toUpperCase();
+  const hasTrack = !!msg.title;
+  // No eyebrow when the headline is already just "AIRPLAY".
+  el.querySelector(".np-eyebrow").hidden = !hasTrack && !msg.client;
+  el.querySelector(".receiver-source").textContent = label;
+  const showClient = hasTrack && !!msg.client;
+  el.querySelector(".receiver-client").textContent = showClient ? msg.client : "";
+  el.querySelector(".receiver-client").hidden = !showClient;
+  el.querySelector(".receiver-client-dot").hidden = !showClient;
+  el.querySelector(".receiver-title").textContent = hasTrack ? msg.title : (msg.client || label);
+  const sub = [msg.artist, msg.album].filter(Boolean).join(" — ");
+  el.querySelector(".receiver-sub").textContent = sub;
+  el.querySelector(".receiver-sub").hidden = !sub;
+  const art = el.querySelector(".receiver-art");
+  if (msg.artwork) {
+    art.style.backgroundImage = `url("${msg.artwork}")`;
+    art.classList.add("has-art");
+  } else {
+    art.style.backgroundImage = "";
+    art.classList.remove("has-art");
+  }
+}
+
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
   ws.addEventListener("open", () => {
@@ -1353,6 +1395,7 @@ function connect() {
         TOP_PAGES[stack[0].pageIndex].kind === "now-playing";
       if (!onNpTop) goToTopLevel();
     }
+    else if (msg.type === "receiver") renderReceiver(msg);
     else if (msg.type === "now_playing") {
       nowPlaying = msg;
       // Refresh NP only if it's the active page or one over — far-off

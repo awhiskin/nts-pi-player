@@ -247,7 +247,140 @@ else
   ok "maximum level set to ${DAC_DB} dB and saved"
 fi
 
-# --- 10. smoke test: play Channel 1, prompt for confirmation -----------------
+# --- 10. AirPlay receiver (shairport-sync) -----------------------------------
+# The Pi doubles as an AirPlay 2 speaker. shairport-sync plays straight to
+# the same DAC; its session hooks tell the backend to stop NTS first and
+# when AirPlay is over. Trixie's shairport-sync package is built without
+# AirPlay 2 and nqptp isn't packaged, so both are built from source at
+# pinned tags (a few minutes on a Pi; skipped when already installed).
+# Skip the whole step with NTS_AIRPLAY=0.
+# See docs/superpowers/specs/2026-12-06-airplay-receiver-design.md.
+
+SHAIRPORT_TAG="5.6.3"
+NQPTP_TAG="1.2.9"
+AIRPLAY_PIPE_DIR="/run/nts-pi-player"
+AIRPLAY_PIPE="${AIRPLAY_PIPE_DIR}/airplay-metadata"
+
+if [ "${NTS_AIRPLAY:-1}" = "0" ]; then
+  step "Skipping AirPlay receiver (NTS_AIRPLAY=0)"
+else
+  step "Installing AirPlay receiver (shairport-sync ${SHAIRPORT_TAG}, nqptp ${NQPTP_TAG})"
+  SRC_DIR="${HOME}/.cache/nts-pi-player/src"
+  mkdir -p "${SRC_DIR}"
+
+  # Build deps from shairport-sync's BUILD.md, plus glib for gdbus-codegen
+  # (D-Bus interface) and curl for the session hooks.
+  sudo apt install -y --no-install-recommends \
+    build-essential git autoconf automake libtool \
+    libpopt-dev libconfig-dev libasound2-dev avahi-daemon libavahi-client-dev \
+    libssl-dev libsoxr-dev libplist-dev libsodium-dev uuid-dev libgcrypt-dev \
+    xxd libplist-utils libavutil-dev libavcodec-dev libavformat-dev \
+    systemd-dev libglib2.0-dev curl
+  ok "build dependencies installed"
+
+  # fetch_tag <repo-url> <dir> <tag>: shallow clone (or re-fetch) at a tag.
+  fetch_tag() {
+    local url="$1" dir="$2" tag="$3"
+    if [ -d "${dir}/.git" ]; then
+      git -C "${dir}" fetch --depth 1 origin "refs/tags/${tag}:refs/tags/${tag}"
+      git -C "${dir}" checkout -q --force "${tag}"
+      git -C "${dir}" clean -qfdx
+    else
+      rm -rf "${dir}"
+      git clone -q --depth 1 --branch "${tag}" "${url}" "${dir}"
+    fi
+  }
+
+  # Captured, not piped into grep -q: with pipefail, grep exiting early
+  # would fail the pipeline and force a rebuild.
+  NQPTP_VERSION="$(nqptp -V 2>&1 || true)"
+  SHAIRPORT_VERSION="$(shairport-sync -V 2>&1 || true)"
+
+  if [[ "${NQPTP_VERSION}" == *"${NQPTP_TAG}"* ]]; then
+    ok "nqptp ${NQPTP_TAG} already installed"
+    NQPTP_CHANGED=0
+  else
+    fetch_tag https://github.com/mikebrady/nqptp.git "${SRC_DIR}/nqptp" "${NQPTP_TAG}"
+    (
+      cd "${SRC_DIR}/nqptp"
+      autoreconf -fi
+      ./configure --with-systemd-startup
+      make -j"$(nproc)"
+      sudo make install
+    )
+    ok "nqptp ${NQPTP_TAG} built and installed"
+    NQPTP_CHANGED=1
+  fi
+
+  if [[ "${SHAIRPORT_VERSION}" == *"${SHAIRPORT_TAG}"* && "${SHAIRPORT_VERSION}" == *AirPlay2* ]]; then
+    ok "shairport-sync ${SHAIRPORT_TAG} (AirPlay 2) already installed"
+  else
+    fetch_tag https://github.com/mikebrady/shairport-sync.git "${SRC_DIR}/shairport-sync" "${SHAIRPORT_TAG}"
+    (
+      cd "${SRC_DIR}/shairport-sync"
+      autoreconf -fi
+      ./configure --sysconfdir=/etc --with-alsa --with-soxr --with-avahi \
+        --with-ssl=openssl --with-systemd-startup --with-airplay-2 \
+        --with-dbus-interface --with-metadata
+      make -j"$(nproc)"
+      # Also creates the shairport-sync user (in the audio group), its
+      # systemd unit and D-Bus policy. Leaves /etc/shairport-sync.conf
+      # alone if it exists, which is why it's (re)written below.
+      sudo make install
+    )
+    ok "shairport-sync ${SHAIRPORT_TAG} built and installed"
+  fi
+
+  # Metadata FIFO in /run (not /tmp: a PrivateTmp= on either service would
+  # hide it). shairport-sync writes, the backend reads. Recreated at boot.
+  sudo tee /etc/tmpfiles.d/nts-pi-player-airplay.conf >/dev/null <<EOF
+# nts-pi-player: shairport-sync metadata pipe (see scripts/setup.sh)
+d ${AIRPLAY_PIPE_DIR} 0755 ${USER_NAME} ${USER_NAME} -
+p ${AIRPLAY_PIPE} 0666 ${USER_NAME} ${USER_NAME} -
+EOF
+  sudo systemd-tmpfiles --create /etc/tmpfiles.d/nts-pi-player-airplay.conf
+  ok "metadata pipe at ${AIRPLAY_PIPE}"
+
+  # Same card rule as backend/player.py: the add-on DAC (found in step 9),
+  # else the onboard jack, else ALSA's default.
+  if [ -n "${DAC_CARD:-}" ]; then
+    AIRPLAY_CARD="${DAC_CARD}"
+  elif grep -qE '^ *[0-9]+ \[Headphones *\]' /proc/asound/cards 2>/dev/null; then
+    AIRPLAY_CARD="Headphones"
+  else
+    AIRPLAY_CARD=""
+  fi
+  if [ -n "${AIRPLAY_CARD}" ]; then
+    AIRPLAY_DEVICE="plughw:CARD=${AIRPLAY_CARD},DEV=0"
+  else
+    AIRPLAY_DEVICE="default"
+    c_red "    ! No DAC or onboard jack found; AirPlay will use ALSA's default device."
+  fi
+
+  sed -e "s|@OUTPUT_DEVICE@|${AIRPLAY_DEVICE}|g" \
+      -e "s|@BACKEND@|http://127.0.0.1:8000|g" \
+      -e "s|@METADATA_PIPE@|${AIRPLAY_PIPE}|g" \
+      "${REPO_DIR}/scripts/shairport-sync.conf.in" \
+    | sudo tee /etc/shairport-sync.conf >/dev/null
+  ok "/etc/shairport-sync.conf written (output ${AIRPLAY_DEVICE})"
+
+  sudo systemctl daemon-reload
+  # make install drops its D-Bus policy in before it creates the
+  # shairport-sync user, so the bus may have loaded it with an "unknown
+  # user" and refuse shairport-sync its name (no DropSession). Reload.
+  sudo systemctl reload dbus
+  sudo systemctl enable nqptp shairport-sync >/dev/null
+  # nqptp first: shairport-sync must (re)start after it.
+  if [ "${NQPTP_CHANGED}" = "1" ] || ! systemctl is-active --quiet nqptp; then
+    sudo systemctl restart nqptp
+  fi
+  sudo systemctl restart shairport-sync
+  # The backend reads the pipe; restart it so it picks up a new one.
+  sudo systemctl restart nts-pi-player
+  ok "AirPlay receiver running as \"$(hostname | sed 's/./\U&/')\""
+fi
+
+# --- 11. smoke test: play Channel 1, prompt for confirmation -----------------
 
 step "Smoke test: playing NTS Channel 1 for ~6 seconds"
 
@@ -290,7 +423,7 @@ case "${ANSWER:-N}" in
     ;;
 esac
 
-# --- 11. final reboot --------------------------------------------------------
+# --- 12. final reboot --------------------------------------------------------
 
 step "All steps complete. Rebooting in 5 seconds (Ctrl-C to abort)"
 sleep 5

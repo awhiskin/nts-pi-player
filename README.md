@@ -216,6 +216,36 @@ sudo alsactl store                         # keep it across reboots
 ```
 
 Before *raising* the level, turn the app volume down first (e.g. to 25%). Each +10 dB is roughly twice as loud at the same app setting.
+
+## AirPlay
+
+The Pi is also an AirPlay 2 speaker, named after its hostname (first letter capitalised). Pick it from the AirPlay menu on an iPhone, iPad or Mac.
+
+- **AirPlay takes over.** Starting AirPlay stops NTS completely, as if you'd pressed stop. A second phone can take over from the first.
+- **The Pi is just a speaker while receiving.** The screen shows the sender's name and, once the phone sends it, the track title, artist, album and cover art. The knob only wakes the screen. Volume comes from the phone, applied under the DAC maximum level above, so a phone at full volume can't go past it.
+- **Afterwards NTS is idle.** About 30 seconds after the phone stops or pauses, the screen returns to Now Playing with nothing loaded. Nothing starts playing on its own. If you play NTS while a phone is still connected but paused, the phone is disconnected first; it may show an error.
+
+`scripts/setup.sh` builds [shairport-sync](https://github.com/mikebrady/shairport-sync) and its timing helper [nqptp](https://github.com/mikebrady/nqptp) from source, because Trixie's package doesn't include AirPlay 2. That takes a few minutes and is skipped on later runs if the pinned versions are already installed. It then writes `/etc/shairport-sync.conf` from `scripts/shairport-sync.conf.in` (re-running setup overwrites local edits). To skip AirPlay entirely:
+
+```sh
+NTS_AIRPLAY=0 ./scripts/setup.sh
+```
+
+How it fits together: shairport-sync plays straight to the same DAC as the NTS player. Before it starts playing it calls `POST /receiver/airplay/begin` on the backend, which stops mpv and replies once the DAC is free. When the session is over it calls `POST /receiver/airplay/end`. Both endpoints only accept calls from the Pi itself. Track info comes through a pipe at `/run/nts-pi-player/airplay-metadata`, created at boot by `/etc/tmpfiles.d/nts-pi-player-airplay.conf`.
+
+Checking on it:
+
+```sh
+systemctl status shairport-sync nqptp
+journalctl -u shairport-sync -n 50
+journalctl -u nts-pi-player | grep -i -E "airplay|dac"
+```
+
+Notes:
+
+- shairport-sync's output device is set from the same card rule as the backend (add-on DAC, else the onboard jack). If you override `NTS_AUDIO_DEVICE`, edit `output_device` in `/etc/shairport-sync.conf` to match, then `sudo systemctl restart shairport-sync`.
+- nqptp needs UDP ports 319 and 320. Raspberry Pi OS Lite has no firewall by default; if you add one, open them.
+- To turn AirPlay off after installing: `sudo systemctl disable --now shairport-sync nqptp`.
 ---
 
 ## Without an encoder

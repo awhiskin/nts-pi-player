@@ -14,6 +14,12 @@ QtObject {
         is_live: false
     })
 
+    // AirPlay receiver state (backend `receiver` message). source is null
+    // while NTS is in charge, "airplay" while the Pi is a speaker.
+    property var receiver: ({
+        source: null, client: "", title: "", artist: "", album: "", artwork: null
+    })
+
     // deck_id -> array of visible cards (back / back-to-top filtered out)
     property var decks: ({})
     // deck_id -> { hasMore, nextOffset, pending }

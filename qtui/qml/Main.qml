@@ -329,6 +329,12 @@ Window {
             if (msg.type === "encoder") win.handleEncoder(msg)
             else if (msg.type === "deck_data") Store.ingestDeck(msg)
             else if (msg.type === "now_playing") Store.np = msg
+            else if (msg.type === "receiver") {
+                const was = Store.receiver.source
+                Store.receiver = msg
+                // AirPlay over: back to Now Playing (idle), passive mode.
+                if (was && !msg.source) win.goToTopLevel()
+            }
             else if (msg.type === "screen_dimmed") {
                 const onNpTop = win.atTop && win.topPages[win.pageIndex].kind === "now-playing"
                 if (!onNpTop) win.goToTopLevel()
@@ -558,6 +564,14 @@ Window {
                 horizontalAlignment: Text.AlignRight
                 text: "VOL " + volumePeek.vol
             }
+        }
+
+        // ── AirPlay receiver overlay (above chrome + volume peek) ─
+        ReceiverOverlay {
+            anchors.fill: parent
+            z: 20
+            // ws://host:port/ws -> http://host:port
+            backendBase: win.backendUrl.replace(/^ws(s?):/, "http$1:").replace(/\/ws\/?$/, "")
         }
 
         // ── keyboard / wheel stand-in for the encoder (dev) ─────

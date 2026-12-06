@@ -8,14 +8,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from backend import nts, recent, recent_decks, resolver, state
 from backend.backlight import BacklightDimmer
 from backend.encoder import EncoderEvent, make_encoder
-from backend.player import Player
+from backend.player import Player, pick_audio_device
+from backend.receiver import (
+    MetadataReader,
+    ReceiverState,
+    dac_card,
+    dac_status,
+    drop_airplay_session,
+    wait_dac_free,
+)
 
 LIVE_STREAMS = {
     "channel-1": "https://stream-relay-geo.ntslive.net/stream",
@@ -46,6 +54,17 @@ EPISODE_BOUNDARY_SLACK = 0.5            # wake just past start_timestamp so the 
 PAUSE_AUTO_STOP_SECONDS = 15 * 60.0
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+# AirPlay (shairport-sync) — see docs/superpowers/specs/2026-12-06-airplay-receiver-design.md.
+# Metadata FIFO, created by a tmpfiles.d rule from setup.sh. /run rather
+# than /tmp so a PrivateTmp= on either service can't hide it.
+AIRPLAY_METADATA_PIPE = "/run/nts-pi-player/airplay-metadata"
+# A phone left paused this long hands the Pi back to NTS, even if
+# shairport-sync's own active-state timeout hasn't fired.
+RECEIVER_PAUSE_END_SECONDS = 30.0
+# Only shairport-sync's hooks (curl on the Pi itself) may call the
+# begin/end endpoints. "testclient" is FastAPI's TestClient.
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "testclient"}
 
 # RECENT LISTENS layout: "none" (one newest-first list, default) or
 # "genre" (genre → subgenre → episodes). Read once at startup.
@@ -98,6 +117,14 @@ _schedule_kick = asyncio.Event()      # set by triggers (play/pause)
 # cancelled on resume, on a fresh play, on eof, or on explicit stop. If
 # it runs to completion, the player is stopped and now_playing goes idle.
 _pause_auto_stop_task: Optional[asyncio.Task] = None
+
+# Who's in charge of the DAC: None = NTS, "airplay" = shairport-sync.
+receiver_state = ReceiverState()
+# The DAC's ALSA card id (e.g. "Pro"), set at startup. None = can't tell
+# (dev machine), which turns the DAC-busy checks into no-ops.
+AUDIO_CARD: Optional[str] = None
+_receiver_pause_end_task: Optional[asyncio.Task] = None
+_receiver_begin_task: Optional[asyncio.Task] = None
 
 now_playing: dict = {
     "state": "idle",
@@ -164,7 +191,89 @@ async def on_encoder_event(event: EncoderEvent) -> None:
     # activity. Keeping the dim gate tied to physical-only meant the UI
     # would advance under remote input while the screen stayed dark.
     dimmer.on_activity()
+    if receiver_state.source:
+        # Receiving AirPlay: the Pi is just a speaker. Input wakes the
+        # screen but doesn't reach the UIs.
+        return
     await broadcast({"type": "encoder", **event})
+
+
+# ── AirPlay receiver ────────────────────────────────────────────────
+
+async def push_receiver() -> None:
+    await broadcast(receiver_state.message())
+
+
+async def receiver_begin() -> None:
+    """AirPlay is starting: stop NTS completely and hand over the DAC.
+    Returns once the DAC is actually free (capped), because
+    shairport-sync's begin hook waits for this before opening it.
+    Idempotent — a second sender taking over is a no-op here. A call that
+    lands while an earlier begin is still handing over (the metadata
+    pipe's `pbeg` and the hook race each other) waits for that one."""
+    global _receiver_begin_task
+    _cancel_receiver_pause_end()
+    if receiver_state.source != "airplay":
+        receiver_state.source = "airplay"
+        _receiver_begin_task = asyncio.create_task(_hand_over_to_receiver())
+    if _receiver_begin_task is not None and not _receiver_begin_task.done():
+        await asyncio.shield(_receiver_begin_task)
+
+
+async def _hand_over_to_receiver() -> None:
+    await player.stop()
+    _reset_now_playing()
+    await push_now_playing()
+    dimmer.on_activity()
+    await push_receiver()
+    # Only mpv letting go matters here. On a resume after the pause
+    # backstop, AirPlay itself still holds the DAC.
+    await wait_dac_free(AUDIO_CARD, held_by=player.pid)
+
+
+async def receiver_end() -> None:
+    """AirPlay is over: back to NTS, idle. Idempotent."""
+    _cancel_receiver_pause_end()
+    if receiver_state.source is None:
+        return
+    receiver_state.source = None
+    receiver_state.client = ""
+    receiver_state.clear_track()
+    await push_receiver()
+
+
+def _cancel_receiver_pause_end() -> None:
+    global _receiver_pause_end_task
+    task = _receiver_pause_end_task
+    _receiver_pause_end_task = None
+    if task is not None and not task.done() and task is not asyncio.current_task():
+        task.cancel()
+
+
+async def _receiver_pause_end_runner() -> None:
+    try:
+        await asyncio.sleep(RECEIVER_PAUSE_END_SECONDS)
+    except asyncio.CancelledError:
+        return
+    await receiver_end()
+
+
+async def on_metadata_item(type_: str, code: str, data: bytes) -> None:
+    global _receiver_pause_end_task
+    event = receiver_state.handle_item(type_, code, data)
+    if event == "resume":
+        if receiver_state.source is None:
+            # The phone resumed after the pause backstop handed the Pi
+            # back to NTS. No begin hook fires for that, so begin here.
+            await receiver_begin()
+        else:
+            _cancel_receiver_pause_end()
+    elif event == "pause":
+        if receiver_state.source is not None:
+            _cancel_receiver_pause_end()
+            _receiver_pause_end_task = asyncio.create_task(_receiver_pause_end_runner())
+    elif event == "changed" and receiver_state.source is not None:
+        await push_receiver()
 
 
 def _cancel_pause_auto_stop() -> None:
@@ -533,6 +642,8 @@ async def _live_schedule_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global AUDIO_CARD
+    AUDIO_CARD = dac_card(pick_audio_device())
     saved = state.load_volume()
     if saved is not None:
         now_playing["volume"] = saved
@@ -546,9 +657,12 @@ async def lifespan(_app: FastAPI):
     _apply_episodes()
     schedule_task = asyncio.create_task(_live_schedule_loop())
     recent_task = asyncio.create_task(_recent_refresh_loop())
+    metadata_reader = MetadataReader(AIRPLAY_METADATA_PIPE, on_metadata_item)
+    metadata_reader.start()
     try:
         yield
     finally:
+        await metadata_reader.stop()
         for task in (schedule_task, recent_task):
             task.cancel()
             try:
@@ -582,6 +696,37 @@ def index() -> FileResponse:
     return FileResponse(FRONTEND_DIR / "index.html")
 
 
+def _require_loopback(request: Request) -> None:
+    host = request.client.host if request.client else None
+    if host not in _LOOPBACK_HOSTS:
+        raise HTTPException(status_code=403)
+
+
+@app.post("/receiver/airplay/begin")
+async def airplay_begin(request: Request) -> dict:
+    _require_loopback(request)
+    await receiver_begin()
+    return {"ok": True}
+
+
+@app.post("/receiver/airplay/end")
+async def airplay_end(request: Request) -> dict:
+    _require_loopback(request)
+    await receiver_end()
+    return {"ok": True}
+
+
+@app.get("/receiver/artwork")
+def receiver_artwork() -> Response:
+    if not receiver_state.art:
+        raise HTTPException(status_code=404)
+    return Response(
+        receiver_state.art,
+        media_type=receiver_state.art_type,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
     await ws.accept()
@@ -589,6 +734,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     try:
         # Sync newly-connected clients to current state.
         await ws.send_text(json.dumps({"type": "now_playing", **now_playing}))
+        await ws.send_text(json.dumps(receiver_state.message()))
         if _schedule:
             await ws.send_text(json.dumps({
                 "type": "deck_data",
@@ -618,8 +764,15 @@ async def _send_deck(ws: WebSocket, deck_id: Optional[str], offset: int) -> None
         pass
 
 
+# Messages that would make NTS play or change its volume. Ignored while
+# a receiver (AirPlay) has the DAC.
+_PLAYBACK_MESSAGES = {"play", "pause", "resume", "stop", "set_volume"}
+
+
 async def handle_message(ws: WebSocket, msg: dict) -> None:
     msg_type = msg.get("type")
+    if receiver_state.source and msg_type in _PLAYBACK_MESSAGES:
+        return
     if msg_type == "ready":
         # Frontend signals it has rendered. One-shot fade-up from the dark
         # boot state; subsequent "ready" messages (reconnects, extra LAN
@@ -726,10 +879,25 @@ async def _handle_play(card_id: Optional[str], queue: Optional[list[str]] = None
     await push_now_playing()
 
     url = await asyncio.to_thread(resolve_play_url, card_id)
+    # AirPlay started while we were resolving: it wins. Checked before
+    # the DAC check below, which would otherwise see AirPlay holding the
+    # DAC and drop the session that just took over.
+    if receiver_state.source:
+        return
     if url is None:
         now_playing["state"] = "error"
         now_playing["error_message"] = "Not available"
         await push_now_playing()
+        return
+    # The DAC is held by someone other than mpv: a (probably paused)
+    # AirPlay session. Ask shairport-sync to let go first.
+    status, owner = dac_status(AUDIO_CARD)
+    if status == "busy" and owner != player.pid:
+        await drop_airplay_session()
+        await wait_dac_free(AUDIO_CARD)
+    # AirPlay may have started while we were dropping; if so it wins, and
+    # begin has already reset now_playing.
+    if receiver_state.source:
         return
     try:
         await player.play(url)
