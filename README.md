@@ -223,7 +223,7 @@ The Pi is also an AirPlay 2 speaker, called "Pi Speakers" by default. Pick it fr
 
 - **AirPlay takes over.** Starting AirPlay stops NTS completely, as if you'd pressed stop. A second phone can take over from the first.
 - **The Pi is just a speaker while receiving.** The screen shows the sender's name and, once the phone sends it, the track title, artist, album and cover art. The knob only wakes the screen. Volume comes from the phone, applied under the DAC maximum level above, so a phone at full volume can't go past it.
-- **Afterwards NTS is idle.** About 30 seconds after the phone stops or pauses, the screen returns to Now Playing with nothing loaded. Nothing starts playing on its own. If you play NTS while a phone is still connected but paused, the phone is disconnected first; it may show an error.
+- **Afterwards NTS is idle.** About 10 seconds after the phone stops or pauses, the screen returns to Now Playing with nothing loaded. Nothing starts playing on its own. If you play NTS while a phone is still connected but paused, the phone is disconnected first; it may show an error.
 
 `scripts/setup.sh` builds [shairport-sync](https://github.com/mikebrady/shairport-sync) and its timing helper [nqptp](https://github.com/mikebrady/nqptp) from source, because Trixie's package doesn't include AirPlay 2. That takes a few minutes and is skipped on later runs if the pinned versions are already installed. It then writes `/etc/shairport-sync.conf` from `scripts/shairport-sync.conf.in` (re-running setup overwrites local edits). To skip AirPlay entirely:
 

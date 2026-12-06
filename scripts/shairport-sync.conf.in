@@ -35,7 +35,7 @@ sessioncontrol = {
     // active_state_timeout): the backend hands the Pi back to NTS, idle.
     run_this_after_exiting_active_state = "/usr/bin/curl -fsS -m 5 -X POST @BACKEND@/receiver/airplay/end";
     wait_for_completion = "yes";
-    active_state_timeout = 30.0;
+    active_state_timeout = 10.0;
 };
 
 metadata = {

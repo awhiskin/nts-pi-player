@@ -61,7 +61,7 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 AIRPLAY_METADATA_PIPE = "/run/nts-pi-player/airplay-metadata"
 # A phone left paused this long hands the Pi back to NTS, even if
 # shairport-sync's own active-state timeout hasn't fired.
-RECEIVER_PAUSE_END_SECONDS = 30.0
+RECEIVER_PAUSE_END_SECONDS = 10.0
 # Only shairport-sync's hooks (curl on the Pi itself) may call the
 # begin/end endpoints. "testclient" is FastAPI's TestClient.
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "testclient"}
