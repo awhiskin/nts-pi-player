@@ -57,13 +57,15 @@ Item {
         spacing: 0
 
         // AIRPLAY · ANDREW'S IPHONE once there's a track; on its own
-        // before that (the client name is the headline then).
+        // before that (the client name is the headline then). Never
+        // "SPOTIFY": its mark in the top bar says so already.
         Eyebrow {
+            id: eyebrow
             // Not when the headline is already just "AIRPLAY".
-            status: (root.hasTrack || root.rx.client) ? root.sourceLabel : ""
+            status: (root.hasTrack || root.rx.client) && root.rx.source !== "spotify" ? root.sourceLabel : ""
             location: root.hasTrack ? (root.rx.client || "") : ""
         }
-        Item { width: 1; height: 24; visible: root.hasTrack || !!root.rx.client }
+        Item { width: 1; height: 24; visible: eyebrow.visible }
 
         Text {
             width: parent.width

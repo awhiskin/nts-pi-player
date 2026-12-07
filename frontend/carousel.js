@@ -1353,13 +1353,16 @@ function renderReceiver(msg) {
   }
   const label = receiverSource === "airplay" ? "AIRPLAY" : receiverSource.toUpperCase();
   const hasTrack = !!msg.title;
-  // No eyebrow when the headline is already just "AIRPLAY".
-  el.querySelector(".np-eyebrow").hidden = !hasTrack && !msg.client;
-  el.querySelector(".receiver-source").textContent = label;
+  // Never "SPOTIFY" in the eyebrow: its mark in the top bar says so.
+  const sourceText = receiverSource === "spotify" ? "" : label;
   const showClient = hasTrack && !!msg.client;
+  // No eyebrow when the headline is already just "AIRPLAY", or when
+  // there's nothing to put in it.
+  el.querySelector(".np-eyebrow").hidden = (!hasTrack && !msg.client) || (!sourceText && !showClient);
+  el.querySelector(".receiver-source").textContent = sourceText;
   el.querySelector(".receiver-client").textContent = showClient ? msg.client : "";
   el.querySelector(".receiver-client").hidden = !showClient;
-  el.querySelector(".receiver-client-dot").hidden = !showClient;
+  el.querySelector(".receiver-client-dot").hidden = !(showClient && sourceText);
   el.querySelector(".receiver-title").textContent = hasTrack ? msg.title : (msg.client || label);
   const sub = [msg.artist, msg.album].filter(Boolean).join(" — ");
   el.querySelector(".receiver-sub").textContent = sub;
