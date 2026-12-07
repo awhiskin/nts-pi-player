@@ -1313,6 +1313,8 @@ async def _handle_play(card_id: Optional[str], queue: Optional[list[str]] = None
     now_playing["card_id"] = card_id
     now_playing.pop("error_message", None)
     await push_now_playing()
+    if card_id and card_id.startswith("episode:") and not meta.get("title"):
+        asyncio.create_task(_fill_episode_meta(card_id))
 
     url = await asyncio.to_thread(resolve_play_url, card_id)
     # AirPlay started while we were resolving: it wins. Checked before
@@ -1337,6 +1339,29 @@ async def _handle_play(card_id: Optional[str], queue: Optional[list[str]] = None
         now_playing["state"] = "error"
         now_playing["error_message"] = f"Playback error: {exc}"
         await push_now_playing()
+
+
+async def _fill_episode_meta(card_id: str) -> None:
+    """Look up the title/subtitle/artwork of an episode played from a deck
+    this process never built. _card_meta lives in memory, so after a
+    backend restart a UI still holding its old decks would otherwise play
+    with a blank title. Runs alongside the (slow) stream resolve."""
+    path = card_id[len("episode:"):]
+    try:
+        data = await asyncio.to_thread(nts.episode, path)
+    except Exception:
+        log.warning("episode lookup failed for %s", path, exc_info=True)
+        return
+    # A full episode response has the same shape as a collection item, so
+    # build the card the same way a deck would (also caches its audio URL).
+    card = _episode_card(_normalize_collection_item(data))
+    _remember_meta(card)
+    if now_playing.get("card_id") != card_id or receiver_state.source:
+        return  # moved on while we were fetching
+    now_playing["title"] = card["label"]
+    now_playing["subtitle"] = card["subtitle"]
+    now_playing["artwork"] = card["artwork"]
+    await push_now_playing()
 
 
 async def _release_receivers_for_nts() -> bool:
