@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -640,6 +640,10 @@ async def on_mpv_event(event: dict) -> None:
         prop = event.get("name")
         data = event.get("data")
         if prop == "time-pos":
+            # mpv drops time-pos to None while a seek is in flight; keep
+            # the last position so the progress bar doesn't blink out.
+            if data is None:
+                return
             # Throttle: only push when elapsed second actually advances.
             # Skip the broadcast entirely for live-style streams — they
             # don't render a progress bar so the once-per-second update
@@ -1086,7 +1090,113 @@ async def _send_deck(ws: WebSocket, deck_id: Optional[str], offset: int) -> None
 
 # Messages that would make NTS play or change its volume. Ignored while
 # a receiver (AirPlay) has the DAC.
-_PLAYBACK_MESSAGES = {"play", "pause", "resume", "stop", "set_volume"}
+_PLAYBACK_MESSAGES = {"play", "pause", "resume", "stop", "set_volume", "seek"}
+
+
+# ── Seeking ─────────────────────────────────────────────────────────
+
+# Never seek right up to the end: landing on EOF ends the file, which
+# advances the queue (or resets to idle) instead of playing the last bit.
+SEEK_END_MARGIN = 1.0
+
+
+class SeekError(Exception):
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def parse_timecode(value) -> float:
+    """Seconds from a number (90, 12.5, "90") or a clock string
+    ("12:30", "1:02:03", "0:05.5"). Raises ValueError otherwise."""
+    if isinstance(value, bool):
+        raise ValueError("not a timecode")
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        # A leading sign applies to the whole timecode: "-1:30" is -90s.
+        sign = -1.0 if text.startswith("-") else 1.0
+        if text[:1] in ("-", "+"):
+            text = text[1:]
+        parts = text.split(":")
+        if not 1 <= len(parts) <= 3:
+            raise ValueError("not a timecode")
+        seconds = 0.0
+        for part in parts:
+            if part.strip()[:1] in ("-", "+"):
+                raise ValueError("not a timecode")
+            seconds = seconds * 60 + float(part)  # ValueError on "" / "abc"
+        seconds *= sign
+    else:
+        raise ValueError("not a timecode")
+    if seconds != seconds or seconds in (float("inf"), float("-inf")):
+        raise ValueError("not a timecode")
+    return seconds
+
+
+async def seek(position=None, delta=None) -> dict:
+    """Seek the current episode. Give exactly one of `position` (absolute
+    timecode, see parse_timecode) or `delta` (± seconds from now). The
+    target is clamped to [0, duration - SEEK_END_MARGIN]. Raises SeekError
+    (status 400 bad input, 409 nothing seekable, 502 mpv refused)."""
+    if (position is None) == (delta is None):
+        raise SeekError(400, "give exactly one of 'position' or 'delta'")
+    try:
+        amount = parse_timecode(position if position is not None else delta)
+    except ValueError:
+        raise SeekError(400, "position/delta must be seconds or a [h:]mm:ss timecode")
+
+    if receiver_state.source:
+        raise SeekError(409, f"{receiver_state.source} is playing")
+    duration = now_playing.get("duration")
+    if (
+        now_playing["state"] != "playing"
+        or now_playing.get("is_live")
+        or _is_live_card(_current_card_id)
+        or not duration
+    ):
+        raise SeekError(409, "nothing seekable is playing")
+
+    if position is None:
+        amount += now_playing.get("elapsed") or 0.0
+    target = max(0.0, min(amount, duration - SEEK_END_MARGIN))
+
+    reply = await player.seek(target)
+    if reply.get("error") != "success":
+        raise SeekError(502, f"mpv: {reply.get('error')}")
+    dimmer.on_activity()
+    # Show the new position now rather than at mpv's next time-pos tick.
+    now_playing["elapsed"] = target
+    await push_now_playing()
+    return {"ok": True, "position": target, "duration": duration}
+
+
+@app.post("/seek")
+async def seek_endpoint(body: dict = Body(...)) -> dict:
+    """POST {"position": 754 | "12:34" | "1:02:03"} or {"delta": 30 | -30}."""
+    return await _seek_http(body.get("position"), body.get("delta"))
+
+
+# GET forms, so a browser address bar or a bare `curl` can drive it:
+#   /seek/15  /seek/-30  /seek/+15  /seek/-1:30   → skip by that much
+#   /seek/to/45:00  /seek/to/2700                 → jump to that time
+@app.get("/seek/to/{timecode}")
+async def seek_to(timecode: str) -> dict:
+    return await _seek_http(position=timecode)
+
+
+@app.get("/seek/{amount}")
+async def seek_by(amount: str) -> dict:
+    return await _seek_http(delta=amount)
+
+
+async def _seek_http(position=None, delta=None) -> dict:
+    try:
+        return await seek(position, delta)
+    except SeekError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
 
 
 async def handle_message(ws: WebSocket, msg: dict) -> None:
@@ -1164,6 +1274,12 @@ async def handle_message(ws: WebSocket, msg: dict) -> None:
         await player.set_volume(value)
         await asyncio.to_thread(state.save_volume, value)
         await push_now_playing()
+        return
+    if msg_type == "seek":
+        try:
+            await seek(msg.get("position"), msg.get("delta"))
+        except SeekError as exc:
+            log.info("seek refused: %s", exc.detail)
         return
 
 

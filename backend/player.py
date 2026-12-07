@@ -148,6 +148,11 @@ class Player:
     async def stop(self) -> None:
         await self._send("stop")
 
+    async def seek(self, position: float) -> dict:
+        """Jump to `position` seconds from the start. Returns mpv's reply:
+        {"error": "success"} when the seek was accepted."""
+        return await self._send("seek", float(position), "absolute+exact")
+
     async def set_volume(self, value: int) -> None:
         await self._send("set_property", "volume", int(value))
 
