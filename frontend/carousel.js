@@ -82,6 +82,12 @@ const stack = [{
   itemCursors: {}, // top-page id -> focused item index within that page's deck
 }];
 
+// The receiver in charge ("airplay" / "spotify"), or null for NTS. Set
+// from the backend's `receiver` message (renderReceiver).
+let receiverSource = null;
+// Spotify's volume as last shown, or null; its bar peeks on a change.
+let receiverVolume = null;
+
 let nowPlaying = {
   state: "idle",
   title: "",
@@ -460,9 +466,9 @@ function adjustVolume(delta) {
 // peek stays up for as long as the user keeps twisting.
 let volumePeekTimer = null;
 
-function peekVolumeHint() {
+function peekVolumeHint(value) {
   if (!volumePeekEl || !volumePeekFillEl || !volumePeekLabelEl) return;
-  const vol = nowPlaying.volume ?? 60;
+  const vol = value ?? nowPlaying.volume ?? 60;
   volumePeekFillEl.style.width = `${vol}%`;
   volumePeekLabelEl.textContent = `VOL ${vol}`;
   volumePeekEl.classList.add("peek");
@@ -629,6 +635,8 @@ function updateChrome() {
     topIndex = stack[0].pageIndex;
     label = deckLabel(entry.deck);
   }
+  // A receiver's overlay is its Now Playing, whatever page is underneath.
+  if (receiverSource) label = "NOW PLAYING";
   if (chromeLabelEl) chromeLabelEl.textContent = label;
   updateSideDots(topIndex);
   applyNpPassiveChrome();
@@ -1317,12 +1325,12 @@ function send(msg) {
   }
 }
 
-// ── AirPlay receiver overlay ───────────────────────────────────
-// Full-screen notice while the Pi is an AirPlay speaker (backend
-// `receiver` message; source null = NTS in charge). The backend stops
-// forwarding encoder input meanwhile, so nothing underneath moves.
-let receiverSource = null;
-
+// ── AirPlay / Spotify receiver overlay ─────────────────────────
+// Full-screen notice while the Pi is an AirPlay or Spotify speaker
+// (backend `receiver` message; source null = NTS in charge). The backend
+// stops forwarding encoder input meanwhile, so nothing underneath moves;
+// for Spotify the knob is its volume, shown in the volume bar when it
+// changes (not when the overlay first appears).
 function renderReceiver(msg) {
   const el = document.getElementById("receiver-overlay");
   if (!el) return;
@@ -1331,6 +1339,13 @@ function renderReceiver(msg) {
   const on = receiverSource !== null;
   el.classList.toggle("on", on);
   el.setAttribute("aria-hidden", on ? "false" : "true");
+  stageEl?.classList.toggle("receiver-on", on);
+  stageEl?.classList.toggle("receiver-spotify", receiverSource === "spotify");
+  updateChrome();
+  const volume = on && Number.isInteger(msg.volume) ? msg.volume : null;
+  const volumeChanged = receiverVolume !== null && volume !== null && volume !== receiverVolume;
+  receiverVolume = volume;
+  if (volumeChanged) peekVolumeHint(volume);
   if (!on) {
     // AirPlay over: back to Now Playing (idle), passive mode.
     if (wasOn) goToTopLevel();

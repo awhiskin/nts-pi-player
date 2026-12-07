@@ -84,7 +84,8 @@ body {
   justify-content: space-between;
   padding: 0 18px;
   color: var(--paper-strong);
-  z-index: 10;
+  /* Above the receiver overlay too, so the clock stays up. */
+  z-index: 30;
   pointer-events: none;
 }
 
@@ -168,9 +169,19 @@ body {
 #stage.np-passive .page {
   border-radius: 0;
 }
-#stage.np-passive .side-dots {
+#stage.np-passive .side-dots,
+#stage.receiver-on .side-dots {
   opacity: 0;
   transition: opacity 320ms var(--ease-out);
+}
+
+/* Spotify's mark in place of NTS's while Spotify is playing. */
+.chrome-mark-spotify,
+#stage.receiver-spotify .chrome-mark-nts {
+  display: none;
+}
+#stage.receiver-spotify .chrome-mark-spotify {
+  display: inline-flex;
 }
 
 /* ── Page carousel (top-level, vertical) ─────────────── */
@@ -806,9 +817,15 @@ body {
   text-align: right;
 }
 
-/* ── AirPlay receiver overlay ────────────────────────── */
-/* Full-screen, above the chrome and volume peek, while the Pi is an
-   AirPlay speaker. Laid out like Now Playing. Swallows pointer input:
+/* Spotify's volume shows in the same bar, over the receiver overlay. */
+#stage.receiver-on .volume-peek {
+  z-index: 25;
+}
+
+/* ── AirPlay / Spotify receiver overlay ──────────────── */
+/* Full-screen, below the chrome and above the page and the volume peek
+   (except during a receiver session, above), while the Pi is a
+   speaker. Laid out like Now Playing. Swallows pointer input:
    the Pi isn't interactive while receiving. */
 .receiver-overlay {
   position: absolute;
