@@ -24,6 +24,7 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.player.play = mock.AsyncMock()
         self.player.pid = 123
         self.broadcast = mock.AsyncMock()
+        self.broadcast_encoder = mock.AsyncMock()
         self.dimmer = mock.Mock()
         self.drop = mock.AsyncMock(return_value=True)
         self.wait_free = mock.AsyncMock(return_value=True)
@@ -36,6 +37,7 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         patches = [
             mock.patch.object(app, "player", self.player),
             mock.patch.object(app, "broadcast", self.broadcast),
+            mock.patch.object(app, "broadcast_encoder", self.broadcast_encoder),
             mock.patch.object(app, "dimmer", self.dimmer),
             mock.patch.object(app, "drop_airplay_session", self.drop),
             mock.patch.object(app, "wait_dac_free", self.wait_free),
@@ -112,12 +114,12 @@ class AppReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.broadcast.reset_mock()
         self.dimmer.reset_mock()
         await app.on_encoder_event({"event": "click"})
-        self.assertEqual(broadcasts_of(self.broadcast, "encoder"), [])
+        self.assertEqual(self.broadcast_encoder.await_count, 0)
         self.dimmer.on_activity.assert_called_once()
 
     async def test_encoder_still_works_without_receiver(self):
         await app.on_encoder_event({"event": "click"})
-        self.assertEqual(len(broadcasts_of(self.broadcast, "encoder")), 1)
+        self.assertEqual(self.broadcast_encoder.await_count, 1)
 
     async def test_play_message_ignored_while_receiving(self):
         await app.receiver_begin("airplay")

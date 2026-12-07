@@ -216,7 +216,38 @@ async def push_now_playing() -> None:
     await broadcast({"type": "now_playing", **now_playing})
 
 
-async def on_encoder_event(event: EncoderEvent) -> None:
+def _is_local(ws: WebSocket) -> bool:
+    client = getattr(ws, "client", None)
+    return client is not None and client.host in ("127.0.0.1", "::1", "localhost")
+
+
+async def broadcast_encoder(event: dict, origin: Optional[WebSocket]) -> None:
+    """Send an encoder event to every UI, telling exactly one of them to
+    act on it. Each UI keeps its own cursor and mirrors every event, so
+    each would otherwise send its own play for whatever it has focused,
+    and when two cursors disagree the last play to resolve wins.
+
+    The acting UI is the one the input came from (`origin`): the browser
+    whose keyboard was used, or for the physical knob (origin None) the
+    Pi's own screen, which connects over loopback. With no local UI
+    connected, every UI acts on the knob, as before."""
+    targets = list(connections)
+    if origin is None:
+        local = [ws for ws in targets if _is_local(ws)]
+        acting = set(local) if local else set(targets)
+    else:
+        acting = {origin}
+    dead: list[WebSocket] = []
+    for ws in targets:
+        try:
+            await ws.send_text(json.dumps({"type": "encoder", **event, "act": ws in acting}))
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        connections.discard(ws)
+
+
+async def on_encoder_event(event: EncoderEvent, origin: Optional[WebSocket] = None) -> None:
     # Any encoder source — GPIO, browser keyboard, LAN client — counts as
     # activity. Keeping the dim gate tied to physical-only meant the UI
     # would advance under remote input while the screen stayed dark.
@@ -230,7 +261,7 @@ async def on_encoder_event(event: EncoderEvent) -> None:
         # Receiving AirPlay: the Pi is just a speaker. Input wakes the
         # screen but doesn't reach the UIs.
         return
-    await broadcast({"type": "encoder", **event})
+    await broadcast_encoder(dict(event), origin)
 
 
 # ── Receivers (AirPlay, Spotify) ────────────────────────────────────
@@ -1214,9 +1245,10 @@ async def handle_message(ws: WebSocket, msg: dict) -> None:
         # browser) feed straight into on_encoder_event — same path the
         # GPIO encoder uses on the Pi. Lets a remote browser drive the
         # Pi UI alongside the physical encoder; both sources broadcast
-        # to all connected clients so they stay in sync.
-        event = {k: v for k, v in msg.items() if k != "type"}
-        await on_encoder_event(event)
+        # to all connected clients so they stay in sync, and only the
+        # sending client is told to act on them (see broadcast_encoder).
+        event = {k: v for k, v in msg.items() if k not in ("type", "act")}
+        await on_encoder_event(event, origin=ws)
         return
     if msg_type == "request_deck":
         # Fire-and-forget — building a deck can stall on yt-dlp/nts.live HTTP

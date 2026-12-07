@@ -16,6 +16,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         self.player.stop = mock.AsyncMock()
         self.player.play = mock.AsyncMock()
         self.broadcast = mock.AsyncMock()
+        self.broadcast_encoder = mock.AsyncMock()
         self.dimmer = mock.Mock()
         self.drop = mock.AsyncMock(return_value=True)
         self.wait_free = mock.AsyncMock(return_value=True)
@@ -31,6 +32,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         patches = [
             mock.patch.object(app, "player", self.player),
             mock.patch.object(app, "broadcast", self.broadcast),
+            mock.patch.object(app, "broadcast_encoder", self.broadcast_encoder),
             mock.patch.object(app, "dimmer", self.dimmer),
             mock.patch.object(app, "drop_airplay_session", self.drop),
             mock.patch.object(app, "wait_dac_free", self.wait_free),
@@ -358,7 +360,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         await self.turn("ccw")
         self.spotify.set_volume.assert_awaited_with(35)
         # The knob doesn't reach the UIs (no navigation underneath).
-        self.assertEqual(broadcasts_of(self.broadcast, "encoder"), [])
+        self.assertEqual(self.broadcast_encoder.await_count, 0)
 
     async def test_knob_volume_clamps(self):
         await self.settled_session()
@@ -447,7 +449,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         await app.on_encoder_event({"event": "click"})
         self.spotify.set_volume.assert_not_awaited()
         self.spotify.pause.assert_not_awaited()
-        self.assertEqual(broadcasts_of(self.broadcast, "encoder"), [])
+        self.assertEqual(self.broadcast_encoder.await_count, 0)
         self.assertIsNone(app.receiver_state.message()["volume"])
 
     async def test_start_volume_from_env_clamped(self):

@@ -271,7 +271,7 @@ function triggerCard(card) {
       card.id === nowPlaying.card_id &&
       (nowPlaying.state === "playing" || nowPlaying.state === "loading");
     if (!sameAsCurrent) {
-      send({ type: "play", card_id: card.id, queue: queueForCurrentContext() });
+      sendAction({ type: "play", card_id: card.id, queue: queueForCurrentContext() });
     }
     goToTopLevel();
   }
@@ -308,7 +308,7 @@ function backGesture() {
       // states are non-actionable — there's nothing to pause, and
       // explicit stop is now handled by the 15-minute pause-auto-stop.
       if (nowPlaying.state === "playing" || nowPlaying.paused) {
-        send({ type: nowPlaying.paused ? "resume" : "pause" });
+        sendAction({ type: nowPlaying.paused ? "resume" : "pause" });
       }
       return;
     }
@@ -454,7 +454,7 @@ function adjustVolume(delta) {
   const next = Math.max(0, Math.min(100, cur + delta));
   if (next !== cur) {
     nowPlaying.volume = next; // optimistic; backend will echo back
-    send({ type: "set_volume", value: next });
+    sendAction({ type: "set_volume", value: next });
   }
   // Always peek — even at the rails (VOL 0 / VOL 100), the user still
   // wants visual confirmation that their input registered.
@@ -1245,7 +1245,17 @@ function handleDeckData(msg) {
   const cards = msg.cards || [];
 
   if (offset === 0) {
+    // A deck re-sent in full (e.g. Recent Listens after a new listen) can
+    // reorder: keep each drilled-in cursor on the card it was on.
+    const focusedIds = stack.map((e) =>
+      e.level === "deck" && e.deck === deckId ? visibleCards(deckId)?.[e.cursor]?.id : undefined,
+    );
     decks[deckId] = cards;
+    stack.forEach((e, i) => {
+      if (focusedIds[i] === undefined) return;
+      const idx = visibleCards(deckId).findIndex((c) => c.id === focusedIds[i]);
+      if (idx >= 0) e.cursor = idx;
+    });
     deckMeta[deckId] = {
       hasMore: !!msg.has_more,
       nextOffset: countContent(cards),
@@ -1267,6 +1277,7 @@ function handleDeckData(msg) {
     meta.pending = false;
   }
   prefetchArtwork(cards);
+  deckArrived(deckId);
 
   // Re-render whichever surface is showing this deck. Multiple top pages
   // can share a deck (channel-1 and channel-2 both read "live") — render
@@ -1323,6 +1334,18 @@ function send(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
   }
+}
+
+// Every UI (this page, the Pi's own screen, other browsers) mirrors every
+// encoder event so they stay on the same page, but the backend marks only
+// one of them `act`: the one the input came from, or the Pi's screen for
+// the physical knob. Only that one sends what the gesture does (play,
+// pause, volume); otherwise two UIs whose cursors disagree would each send
+// a play and the last to resolve would win.
+let eventActs = true;
+
+function sendAction(msg) {
+  if (eventActs) send(msg);
 }
 
 // ── AirPlay / Spotify receiver overlay ─────────────────────────
@@ -1413,10 +1436,14 @@ function connect() {
       // screen fully fades out). Doing the snap while the screen is still
       // partially lit means the UI is already at NP by the time the user
       // wakes it. Skip the snap if we're already at NP top-level.
-      const onNpTop =
-        stack.length === 1 &&
-        TOP_PAGES[stack[0].pageIndex].kind === "now-playing";
-      if (!onNpTop) goToTopLevel();
+      // Queued behind any input still waiting on a deck, so it lands in
+      // the same order as in the other UIs.
+      enqueueInput(() => {
+        const onNpTop =
+          stack.length === 1 &&
+          TOP_PAGES[stack[0].pageIndex].kind === "now-playing";
+        if (!onNpTop) goToTopLevel();
+      });
     }
     else if (msg.type === "receiver") renderReceiver(msg);
     else if (msg.type === "now_playing") {
@@ -1454,7 +1481,90 @@ function clearPressHeld() {
   }
 }
 
+// ── Input queue ────────────────────────────────────────────────
+// Encoder events are applied one at a time, in order, and an event that
+// needs a deck this UI hasn't received yet waits for it rather than being
+// dropped (or bouncing to the next page). Dropping made UIs drift apart:
+// each fetches decks on its own, so a turn that landed while one was
+// still loading moved the cursor in the others but not there. Waiting
+// means every UI applies the same events to the same data.
+const DECK_WAIT_MS = 8000;
+const deckWaiters = {}; // deck_id -> [resolve]
+let inputChain = Promise.resolve();
+
+function enqueueInput(fn) {
+  inputChain = inputChain.then(fn).catch((err) => console.error(err));
+}
+
+function waitForDeck(deckId) {
+  return new Promise((resolve) => {
+    // Don't block input forever if the backend never answers (a failed
+    // fetch sends nothing back).
+    const timer = setTimeout(done, DECK_WAIT_MS);
+    function done() {
+      clearTimeout(timer);
+      resolve();
+    }
+    (deckWaiters[deckId] ||= []).push(done);
+  });
+}
+
+function deckArrived(deckId) {
+  const waiters = deckWaiters[deckId];
+  if (!waiters) return;
+  delete deckWaiters[deckId];
+  waiters.forEach((done) => done());
+}
+
+// The deck `event` needs that hasn't arrived yet, if any: the current
+// page's deck before moving or clicking in it, or the next page of a
+// deck when the cursor would move past the last loaded card.
+function deckNeededFor(event) {
+  const isRotate = event.event === "rotate";
+  if (!isRotate && event.event !== "click") return null;
+  if (isRotate && pressHeld) return null; // volume
+  const entry = currentEntry();
+  if (entry.level === "top") {
+    const page = TOP_PAGES[entry.pageIndex];
+    if (page.kind === "now-playing") return null;
+    if (page.kind === "channel") return !isRotate && !decks.live ? "live" : null;
+    return page.deck && !decks[page.deck] ? page.deck : null;
+  }
+  if (!decks[entry.deck]) return entry.deck;
+  if (isRotate && event.direction === "cw") {
+    const meta = deckMeta[entry.deck];
+    const cards = visibleCards(entry.deck);
+    if (meta && meta.hasMore && entry.cursor >= cards.length - 1) {
+      if (!meta.pending) {
+        meta.pending = true;
+        send({ type: "request_deck", deck_id: entry.deck, offset: meta.nextOffset });
+      }
+      return entry.deck;
+    }
+  }
+  return null;
+}
+
 function handleEncoder(event) {
+  enqueueInput(async () => {
+    const deckId = deckNeededFor(event);
+    if (deckId) {
+      const before = decks[deckId] ? decks[deckId].length : -1;
+      await waitForDeck(deckId);
+      // Timed out on a next page: let the next turn ask again.
+      const meta = deckMeta[deckId];
+      if (meta && decks[deckId] && decks[deckId].length === before) meta.pending = false;
+    }
+    eventActs = event.act !== false;
+    try {
+      applyEncoder(event);
+    } finally {
+      eventActs = true;
+    }
+  });
+}
+
+function applyEncoder(event) {
   if (event.event === "rotate") {
     const direction = event.direction === "cw" ? "next" : "prev";
     if (pressHeld) {

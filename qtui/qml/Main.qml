@@ -137,7 +137,7 @@ Window {
             const np = Store.np
             const sameAsCurrent = card.id === np.card_id && (np.state === "playing" || np.state === "loading")
             if (!sameAsCurrent) {
-                send({ type: "play", card_id: card.id, queue: queueForCurrentContext() })
+                sendAction({ type: "play", card_id: card.id, queue: queueForCurrentContext() })
                 optimisticNowPlaying(card)
             }
             goToTopLevel()
@@ -186,7 +186,7 @@ Window {
             const page = topPages[pageIndex]
             if (page.kind === "now-playing") {
                 const np = Store.np
-                if (np.state === "playing" || np.paused) send({ type: np.paused ? "resume" : "pause" })
+                if (np.state === "playing" || np.paused) sendAction({ type: np.paused ? "resume" : "pause" })
                 return
             }
             goToTopLevel("interactive")
@@ -240,7 +240,7 @@ Window {
         const next = Math.max(0, Math.min(100, cur + delta))
         if (next !== cur) {
             Store.np = Object.assign({}, Store.np, { volume: next })
-            send({ type: "set_volume", value: next })
+            sendAction({ type: "set_volume", value: next })
         }
         volumePeek.peek()
     }
@@ -275,7 +275,128 @@ Window {
         pressWatchdog.stop()
     }
 
+    // ── input queue (carousel.js) ───────────────────────────────
+    // Encoder events are applied one at a time, in order, and one that
+    // needs a deck this UI hasn't received yet waits for it instead of
+    // being dropped, so every UI applies the same events to the same data
+    // and their cursors stay together.
+    readonly property int deckWaitMs: 8000
+    property var deckWaiters: ({})
+    property var inputChain: Promise.resolve()
+
+    function enqueueInput(fn) {
+        inputChain = inputChain.then(fn).catch(e => console.error(e))
+    }
+
+    function waitForDeck(deckId) {
+        return new Promise(resolve => {
+            // Don't block input forever if the backend never answers.
+            const timer = Qt.createQmlObject("import QtQuick; Timer {}", win)
+            timer.interval = deckWaitMs
+            let settled = false
+            const done = () => {
+                if (settled) return
+                settled = true
+                timer.stop()
+                timer.destroy()
+                resolve()
+            }
+            timer.triggered.connect(done)
+            timer.start()
+            if (!deckWaiters[deckId]) deckWaiters[deckId] = []
+            deckWaiters[deckId].push(done)
+        })
+    }
+
+    function deckArrived(deckId) {
+        const waiters = deckWaiters[deckId]
+        if (!waiters) return
+        delete deckWaiters[deckId]
+        waiters.forEach(done => done())
+    }
+
+    function deckNeededFor(ev) {
+        const isRotate = ev.event === "rotate"
+        if (!isRotate && ev.event !== "click") return null
+        if (isRotate && pressHeld) return null
+        if (atTop) {
+            const page = topPages[pageIndex]
+            if (page.kind === "now-playing") return null
+            if (page.kind === "channel") return !isRotate && !Store.cards("live") ? "live" : null
+            return page.deck && !Store.cards(page.deck) ? page.deck : null
+        }
+        const entry = deckStack[deckStack.length - 1]
+        const cards = Store.cards(entry.deck)
+        if (!cards) return entry.deck
+        if (isRotate && ev.direction === "cw") {
+            const meta = Store.deckMeta[entry.deck]
+            if (meta && meta.hasMore && entry.cursor >= cards.length - 1) {
+                if (!meta.pending) {
+                    meta.pending = true
+                    send({ type: "request_deck", deck_id: entry.deck, offset: meta.nextOffset })
+                }
+                return entry.deck
+            }
+        }
+        return null
+    }
+
     function handleEncoder(ev) {
+        enqueueInput(() => {
+            const deckId = deckNeededFor(ev)
+            if (!deckId) return applyEncoderAs(ev)
+            const before = Store.cards(deckId) ? Store.cards(deckId).length : -1
+            return waitForDeck(deckId).then(() => {
+                // Timed out on a next page: let the next turn ask again.
+                const meta = Store.deckMeta[deckId]
+                const cards = Store.cards(deckId)
+                if (meta && cards && cards.length === before) meta.pending = false
+                applyEncoderAs(ev)
+            })
+        })
+    }
+
+    // Every UI mirrors every encoder event, but the backend marks only one
+    // `act` (the one the input came from; this screen for the physical
+    // knob). Only that one sends play / pause / volume, so two UIs whose
+    // cursors disagree can't race each other's plays.
+    property bool eventActs: true
+
+    function sendAction(msg) {
+        if (eventActs) send(msg)
+    }
+
+    function applyEncoderAs(ev) {
+        eventActs = ev.act !== false
+        try {
+            applyEncoder(ev)
+        } finally {
+            eventActs = true
+        }
+    }
+
+    // A deck re-sent in full (e.g. Recent Listens after a new listen) can
+    // reorder: keep each drilled-in cursor on the card it was on.
+    function ingestDeck(msg) {
+        const deckId = msg.deck_id
+        const focusedIds = (msg.offset || 0) === 0
+            ? deckStack.map(e => {
+                const cards = e.deck === deckId ? Store.cards(deckId) : null
+                return cards && cards[e.cursor] ? cards[e.cursor].id : undefined
+            })
+            : []
+        Store.ingestDeck(msg)
+        focusedIds.forEach((id, i) => {
+            if (id === undefined) return
+            const idx = (Store.cards(deckId) || []).findIndex(c => c.id === id)
+            if (idx < 0) return
+            deckStack[i].cursor = idx
+            deckStack[i].item.focused = idx
+        })
+        deckArrived(deckId)
+    }
+
+    function applyEncoder(ev) {
         if (ev.event === "rotate") {
             const direction = ev.direction === "cw" ? "next" : "prev"
             if (pressHeld) {
@@ -327,7 +448,7 @@ Window {
             let msg
             try { msg = JSON.parse(message) } catch (e) { return }
             if (msg.type === "encoder") win.handleEncoder(msg)
-            else if (msg.type === "deck_data") Store.ingestDeck(msg)
+            else if (msg.type === "deck_data") win.ingestDeck(msg)
             else if (msg.type === "now_playing") Store.np = msg
             else if (msg.type === "receiver") {
                 const was = Store.receiver.source
@@ -336,8 +457,12 @@ Window {
                 if (was && !msg.source) win.goToTopLevel()
             }
             else if (msg.type === "screen_dimmed") {
-                const onNpTop = win.atTop && win.topPages[win.pageIndex].kind === "now-playing"
-                if (!onNpTop) win.goToTopLevel()
+                // Queued behind input still waiting on a deck, so it lands
+                // in the same order as in the other UIs.
+                win.enqueueInput(() => {
+                    const onNpTop = win.atTop && win.topPages[win.pageIndex].kind === "now-playing"
+                    if (!onNpTop) win.goToTopLevel()
+                })
             }
         }
     }
