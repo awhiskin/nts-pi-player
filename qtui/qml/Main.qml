@@ -465,11 +465,14 @@ Window {
         }
 
         // ── chrome bar ──────────────────────────────────────────
+        // Above the receiver overlay too: the clock stays up, and the
+        // mark says what's playing (Spotify's, or NTS's otherwise).
         Item {
             id: chrome
             width: stage.width
             height: Theme.chromeH
-            z: 10
+            z: 30
+            readonly property string receiverSource: Store.receiver.source || ""
             Row {
                 anchors.left: parent.left
                 anchors.leftMargin: 18
@@ -477,13 +480,16 @@ Window {
                 spacing: 10
                 Image {
                     anchors.verticalCenter: parent.verticalCenter
-                    source: "assets/nts-mark.png"
+                    source: chrome.receiverSource === "spotify" ? "assets/spotify-mark.png" : "assets/nts-mark.png"
                     sourceSize: Qt.size(24, 24)
                     width: 24; height: 24
                 }
                 MetaLabel {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: win.atTop ? win.topPages[win.pageIndex].label
+                    // A receiver's overlay is its Now Playing, whatever
+                    // page is underneath.
+                    text: chrome.receiverSource ? "NOW PLAYING"
+                        : win.atTop ? win.topPages[win.pageIndex].label
                                     : Store.deckLabel(win.deckStack[win.deckStack.length - 1].deck)
                 }
             }
@@ -495,7 +501,7 @@ Window {
                 Row {
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 8
-                    opacity: win.npPassive ? 0 : 1
+                    opacity: (win.npPassive || chrome.receiverSource) ? 0 : 1
                     Behavior on opacity { NumberAnimation { duration: 320; easing.type: Easing.Bezier; easing.bezierCurve: Theme.easeOut } }
                     Repeater {
                         model: win.topPages.length
@@ -566,7 +572,7 @@ Window {
             }
         }
 
-        // ── AirPlay receiver overlay (above chrome + volume peek) ─
+        // ── receiver overlay (above the volume peek, below chrome) ─
         ReceiverOverlay {
             anchors.fill: parent
             z: 20
