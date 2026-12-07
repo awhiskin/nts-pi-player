@@ -61,6 +61,23 @@ Each step is commented in [`scripts/setup.sh`](scripts/setup.sh), and re-running
 8. Installs the [AirPlay](#airplay) and [Spotify](#spotify) receivers.
 9. Runs the smoke test and reboots.
 
+### Update a Pi
+
+Keep the Pi on a clean checkout of `main`, then update it with a pull and a restart:
+
+```sh
+cd ~/nts-pi-player
+git pull --ff-only
+sudo systemctl restart nts-pi-player        # backend: backend/, frontend/
+sudo systemctl restart nts-pi-player-ui     # screen: qtui/ (only if it changed)
+```
+
+Restarting the backend stops whatever is playing, and the screen shows nothing playing until you choose something again.
+
+If the pull changed `requirements.txt`, anything under `scripts/` or a service definition, re-run `./scripts/setup.sh` instead. It's safe to re-run, but it repeats the smoke test and reboots.
+
+`git status` on the Pi should be clean. Local edits there make `git pull --ff-only` stop, and they are easy to lose track of.
+
 Once the backend is running you can also browse to `http://<pi-ip>:8000` from another device on the LAN. The keyboard fallback (see [Without an encoder](#without-an-encoder)) lets you play a stream and check audio.
 
 ---
