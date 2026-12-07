@@ -483,6 +483,7 @@ Window {
                     source: chrome.receiverSource === "spotify" ? "assets/spotify-mark.png" : "assets/nts-mark.png"
                     sourceSize: Qt.size(24, 24)
                     width: 24; height: 24
+                    fillMode: Image.PreserveAspectFit
                 }
                 MetaLabel {
                     anchors.verticalCenter: parent.verticalCenter
