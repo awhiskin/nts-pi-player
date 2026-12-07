@@ -168,7 +168,8 @@ class ReceiverStateTests(unittest.TestCase):
     def test_message_idle(self):
         self.assertEqual(receiver.ReceiverState().message(), {
             "type": "receiver", "source": None, "client": "", "title": "",
-            "artist": "", "album": "", "artwork": None, "volume": None,
+            "artist": "", "album": "", "artwork": None, "artwork_hd": None,
+            "volume": None,
         })
 
     def test_bundle_reports_changed_once(self):
@@ -283,7 +284,7 @@ class ReceiverStateTests(unittest.TestCase):
         t = s.tracks["spotify"]
         self.assertEqual((t.title, t.artist, t.album), ("Be With Me", "A, B", "Album"))
         self.assertEqual(t.uri, "spotify:track:1")
-        self.assertEqual(url, "https://img/default")
+        self.assertEqual(url, "https://img/large")
 
     def test_set_spotify_item_replaces_every_field(self):
         s = receiver.ReceiverState()
@@ -293,10 +294,41 @@ class ReceiverStateTests(unittest.TestCase):
         self.assertEqual((t.title, t.artist, t.album, t.uri), ("", "", "", "spotify:track:2"))
         self.assertIsNone(url)
 
+    def test_spotify_hd_artwork_is_the_xlarge_cover(self):
+        s = receiver.ReceiverState()
+        s.source = "spotify"
+        cover = [
+            {"url": "https://img/large", "size": "large"},
+            {"url": "https://img/xlarge", "size": "xlarge"},
+        ]
+        s.set_spotify_item(spotify_item(cover=cover))
+        self.assertEqual(s.message()["artwork_hd"], "https://img/xlarge")
+        # A track without one doesn't keep the last track's.
+        s.set_spotify_item(spotify_item(uri="spotify:track:2"))
+        self.assertIsNone(s.message()["artwork_hd"])
+        s.set_spotify_item(spotify_item(cover=cover))
+        s.clear("spotify")
+        self.assertIsNone(s.message()["artwork_hd"])
+
+    def test_spotify_hd_artwork_must_be_http(self):
+        s = receiver.ReceiverState()
+        s.source = "spotify"
+        s.set_spotify_item(spotify_item(cover=[{"url": "javascript:x", "size": "xlarge"}]))
+        self.assertIsNone(s.message()["artwork_hd"])
+
+    def test_set_spotify_item_cover_falls_back_to_default_size(self):
+        s = receiver.ReceiverState()
+        item = spotify_item(cover=[
+            {"url": "https://img/small", "size": "small"},
+            {"url": "https://img/default", "size": "default"},
+            {"url": "https://img/xlarge", "size": "xlarge"},
+        ])
+        self.assertEqual(s.set_spotify_item(item), "https://img/default")
+
     def test_set_spotify_item_cover_falls_back_to_another_size(self):
         s = receiver.ReceiverState()
-        item = spotify_item(cover=[{"url": "https://img/large", "size": "large"}])
-        self.assertEqual(s.set_spotify_item(item), "https://img/large")
+        item = spotify_item(cover=[{"url": "https://img/small", "size": "small"}])
+        self.assertEqual(s.set_spotify_item(item), "https://img/small")
 
     def test_set_spotify_item_tolerates_odd_shapes(self):
         s = receiver.ReceiverState()

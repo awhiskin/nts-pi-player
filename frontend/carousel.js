@@ -1365,8 +1365,13 @@ function renderReceiver(msg) {
   el.querySelector(".receiver-sub").textContent = sub;
   el.querySelector(".receiver-sub").hidden = !sub;
   const art = el.querySelector(".receiver-art");
-  if (msg.artwork) {
-    art.style.backgroundImage = `url("${msg.artwork}")`;
+  if (msg.artwork || msg.artwork_hd) {
+    // Spotify's full-size cover, straight from its CDN, layered over the
+    // Pi's copy: that shows at once and stays if the big one fails.
+    art.style.backgroundImage = [msg.artwork_hd, msg.artwork]
+      .filter(Boolean)
+      .map((u) => `url("${u.replace(/"/g, "%22")}")`)
+      .join(", ");
     art.classList.add("has-art");
   } else {
     art.style.backgroundImage = "";

@@ -107,7 +107,7 @@ first time.
 | `playback_state`/`playback_changed` status `playing` or `buffering` | `receiver_begin("spotify")` (cancels backstop); on the first `playing` of a session set volume to `NTS_SPOTIFY_VOLUME` |
 | status `paused` or `idle` | if Spotify in charge: arm backstop |
 | `is_active` becomes false | `receiver_end("spotify")`; clear buffer |
-| `track_changed` / `playback_state.item` | Spotify buffer ← title/artist/album/uri; cover: `default` size (≈300 px) URL, fetched as today |
+| `track_changed` / `playback_state.item` | Spotify buffer ← title/artist/album/uri; cover: `large` size (640 px) URL, else `default` (≈300 px), fetched as today |
 
 - "Ending a lingering Spotify session" (NTS play, AirPlay begin, the old
   `_end_spotify_session`) becomes `deactivate`. `has_session()` becomes "the

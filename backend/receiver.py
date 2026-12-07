@@ -197,6 +197,9 @@ class TrackInfo:
     art_type: str = ""
     art_version: int = 0
     uri: str = ""  # Spotify only
+    # Spotify only: the biggest cover's CDN URL, for browsers to load
+    # straight from Spotify (the Pi screen makes do with `art`).
+    art_hd: str = ""
 
 
 def _dict(v) -> dict:
@@ -242,6 +245,7 @@ class ReceiverState:
             "artist": t.artist,
             "album": t.album,
             "artwork": f"/receiver/artwork?v={self.source}-{t.art_version}" if t.art else None,
+            "artwork_hd": t.art_hd or None,
             # Spotify only: the knob controls it, so the screen shows it.
             "volume": self.spotify_volume if self.source == "spotify" else None,
         }
@@ -268,8 +272,10 @@ class ReceiverState:
 
     def set_spotify_item(self, item: dict) -> Optional[str]:
         """Fill the Spotify buffer from a Soloist `item` (every field
-        replaced). Returns its cover URL, the ~300 px "default" size if
-        there is one, else None."""
+        replaced). Returns its cover URL, or None: the 640 px "large"
+        size, which fills the screen without the decode cost of
+        "xlarge" (up to ~2000 px), else the ~300 px "default", else
+        whatever there is."""
         deco = _dict(item.get("decorations"))
         t = self.tracks["spotify"]
         t.title = _name(item)
@@ -282,9 +288,15 @@ class ReceiverState:
             c for c in _list(_dict(deco.get("visual_identity")).get("cover"))
             if isinstance(c, dict) and c.get("url")
         ]
-        for c in covers:
-            if c.get("size") == "default":
-                return str(c["url"])
+        t.art_hd = next(
+            (str(c["url"]) for c in covers
+             if c.get("size") == "xlarge" and str(c["url"]).startswith(("http://", "https://"))),
+            "",
+        )
+        for size in ("large", "default"):
+            for c in covers:
+                if c.get("size") == size:
+                    return str(c["url"])
         return str(covers[0]["url"]) if covers else None
 
     def handle_item(self, type_: str, code: str, data: bytes) -> Optional[str]:

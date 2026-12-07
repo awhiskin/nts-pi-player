@@ -567,7 +567,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
 
     # ── track, cover art ───────────────────────────────────────────────
 
-    async def test_track_changed_fills_buffer_and_fetches_default_cover(self):
+    async def test_track_changed_fills_buffer_and_fetches_large_cover(self):
         self.fetch.return_value = b"\xff\xd8img"
         await self.ev("device_changed", is_active=True)
         self.broadcast.reset_mock()
@@ -576,7 +576,7 @@ class AppSpotifyTests(unittest.IsolatedAsyncioTestCase):
         t = app.receiver_state.tracks["spotify"]
         self.assertEqual((t.title, t.artist, t.album), ("Be With Me", "A, B", "Album"))
         self.fetch.assert_awaited_once()
-        self.assertEqual(self.fetch.await_args.args[0], "https://img/default")
+        self.assertEqual(self.fetch.await_args.args[0], "https://img/large")
         resp = app.receiver_artwork()
         self.assertEqual(resp.body, b"\xff\xd8img")
         self.assertEqual(resp.media_type, "image/jpeg")
