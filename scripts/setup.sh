@@ -274,6 +274,24 @@ else
   OUTPUT_DEVICE="default"
 fi
 
+# --- Wi-Fi power saving off (for the receivers) ------------------------------
+# With power saving on, the Wi-Fi chip dozes and misses mDNS queries, so
+# iPhones stop listing the AirPlay speaker (and Spotify can lose the
+# device) while a Mac, which caches the advert, still shows it. Turn it
+# off for every Wi-Fi connection NetworkManager brings up, and now.
+
+if systemctl is-active --quiet NetworkManager; then
+  step "Turning off Wi-Fi power saving"
+  printf '[connection]\n# 2 = disable\nwifi.powersave = 2\n' \
+    | sudo tee /etc/NetworkManager/conf.d/nts-wifi-powersave-off.conf >/dev/null
+  for IFACE in $(ls /sys/class/net); do
+    if [ -d "/sys/class/net/${IFACE}/wireless" ]; then
+      sudo iw dev "${IFACE}" set power_save off 2>/dev/null || true
+    fi
+  done
+  ok "Wi-Fi power saving off (now and after reboots)"
+fi
+
 # --- 8. AirPlay receiver (shairport-sync) -----------------------------------
 # The Pi doubles as an AirPlay 2 speaker. shairport-sync plays straight to
 # the same DAC; its session hooks tell the backend to stop NTS first and
