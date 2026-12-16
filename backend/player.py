@@ -80,7 +80,10 @@ class Player:
             "mpv",
             "--idle",
             "--no-video",
-            "--really-quiet",
+            # Warnings and errors (stream drops, reconnects, decoder and
+            # ALSA trouble) go to stderr, which reaches the journal.
+            "--quiet",
+            "--msg-level=all=warn",
             f"--input-ipc-server={SOCKET_PATH}",
         ]
         device = pick_audio_device()
@@ -91,7 +94,6 @@ class Player:
             args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
         )
         # Wait for socket to be ready (mpv creates it asynchronously)
         for _ in range(50):

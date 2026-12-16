@@ -97,6 +97,26 @@ RECENT_GROUPING = recent_decks.grouping_from_env(os.getenv("NTS_RECENT_GROUPING"
 
 log = logging.getLogger(__name__)
 
+# uvicorn configures only its own loggers, so the backend's INFO lines
+# (why playback started and stopped) would otherwise be dropped. They go
+# to stderr, which systemd puts in the journal.
+_backend_log = logging.getLogger("backend")
+if not _backend_log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    _backend_log.addHandler(_handler)
+    _backend_log.setLevel(logging.INFO)
+
+
+def _playing_desc() -> str:
+    """What NTS is doing, for the log: e.g. "channel-1 (playing, 1234s in)"."""
+    card = now_playing.get("card_id") or "nothing"
+    state = now_playing.get("state")
+    elapsed = now_playing.get("elapsed")
+    if isinstance(elapsed, (int, float)):
+        return f"{card} ({state}, {elapsed:.0f}s in)"
+    return f"{card} ({state})"
+
 connections: set[WebSocket] = set()
 player = Player()
 encoder = make_encoder()
@@ -302,6 +322,10 @@ def _receiver_current(source: str, generation: int) -> bool:
 async def _hand_over_to_receiver(
     source: str, generation: int, previous: Optional[str] = None
 ) -> None:
+    if now_playing.get("state") != "idle":
+        log.warning("%s took over: stopping NTS %s", source, _playing_desc())
+    else:
+        log.info("%s took over (previous receiver: %s)", source, previous)
     await player.stop()
     _reset_now_playing()
     await push_now_playing()
@@ -341,6 +365,7 @@ async def receiver_end(source: str) -> None:
     if receiver_state.source != source:
         return
     _cancel_receiver_pause_end()
+    log.info("%s session ended: back to NTS, idle", source)
     receiver_state.source = None
     if source != "spotify":
         # A Spotify session outlives the pause backstop (a resume may not
@@ -519,6 +544,7 @@ async def on_spotify_event(type_: str, msg: dict) -> None:
             # opens it. Nothing may follow (nothing queued, or it fails):
             # hand back to NTS unless buffering/playing (via begin)
             # cancels this.
+            log.warning("Spotify: Pi picked as the active device (%s)", type_)
             await _start_spotify_settling()
             await receiver_begin("spotify")
             _arm_receiver_pause_end("spotify")
@@ -531,6 +557,8 @@ async def on_spotify_event(type_: str, msg: dict) -> None:
                 _arm_receiver_pause_end("spotify")
             return
         elif not active:
+            if was:
+                log.info("Spotify: Pi no longer the active device (%s)", type_)
             await _stop_spotify_settling()
             await receiver_end("spotify")
             receiver_state.clear("spotify")
@@ -652,6 +680,7 @@ async def _pause_auto_stop_runner() -> None:
     # cancel.
     if not now_playing.get("paused"):
         return
+    log.info("paused too long: stopping %s", _playing_desc())
     try:
         await player.stop()
     except Exception:
@@ -725,6 +754,13 @@ async def on_mpv_event(event: dict) -> None:
         # paths that actually need to fire (resume / new play / explicit
         # stop / reset to idle) handle it themselves.
         reason = event.get("reason")
+        if reason in ("eof", "error"):
+            log.warning(
+                "mpv ended %s: reason=%s file_error=%s",
+                _playing_desc(), reason, event.get("file_error"),
+            )
+        else:
+            log.info("mpv ended %s: reason=%s", _playing_desc(), reason)
         if reason == "error":
             now_playing["state"] = "error"
             now_playing["error_message"] = "Stream failed"
@@ -1230,6 +1266,11 @@ async def _seek_http(position=None, delta=None) -> dict:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 
 
+def _ws_client(ws) -> str:
+    client = getattr(ws, "client", None)
+    return f"{client.host}" if client else "?"
+
+
 async def handle_message(ws: WebSocket, msg: dict) -> None:
     msg_type = msg.get("type")
     if receiver_state.source and msg_type in _PLAYBACK_MESSAGES:
@@ -1268,6 +1309,7 @@ async def handle_message(ws: WebSocket, msg: dict) -> None:
         kick_schedule_refresh()
         return
     if msg_type == "stop":
+        log.info("stop from %s: %s", _ws_client(ws), _playing_desc())
         await player.stop()
         _reset_now_playing()
         await push_now_playing()
@@ -1277,6 +1319,7 @@ async def handle_message(ws: WebSocket, msg: dict) -> None:
         # paused — buffered audio diverges from the live edge. Stop the
         # stream instead and surface as paused; resume re-issues play.
         if _is_live_card(_current_card_id):
+            log.info("pause from %s: stopping live %s", _ws_client(ws), _playing_desc())
             await player.stop()
             now_playing["paused"] = True
             # mpv property-change won't fire for this synthetic pause —
@@ -1348,6 +1391,7 @@ async def _handle_play(card_id: Optional[str], queue: Optional[list[str]] = None
     if card_id and card_id.startswith("episode:") and not meta.get("title"):
         asyncio.create_task(_fill_episode_meta(card_id))
 
+    log.info("play %s", card_id)
     url = await asyncio.to_thread(resolve_play_url, card_id)
     # AirPlay started while we were resolving: it wins. Checked before
     # the DAC check below, which would otherwise see AirPlay holding the
@@ -1355,6 +1399,7 @@ async def _handle_play(card_id: Optional[str], queue: Optional[list[str]] = None
     if receiver_state.source:
         return
     if url is None:
+        log.warning("play %s: no stream URL", card_id)
         now_playing["state"] = "error"
         now_playing["error_message"] = "Not available"
         await push_now_playing()
@@ -1368,6 +1413,7 @@ async def _handle_play(card_id: Optional[str], queue: Optional[list[str]] = None
     try:
         await player.play(url)
     except Exception as exc:
+        log.warning("play %s: mpv refused: %s", card_id, exc)
         now_playing["state"] = "error"
         now_playing["error_message"] = f"Playback error: {exc}"
         await push_now_playing()
